@@ -18,6 +18,10 @@ singula-star f243d1e on take them; earlier ones do not.
 - A slot that used a wallet delegation asks the wallet to sign it once
   more: delegations kept by 0.6 are of the old key type.
 
+### Security
+
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ## [0.6.0] - 2026-12-07
 
 Connects to the Singula network's Control Planes from 2026-12-07 on, which
