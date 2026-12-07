@@ -331,15 +331,17 @@ enum Exit {
     Lost(String),
     /// The network closed a session, for this reason.
     Closed(CloseReason),
+    /// The session's Control Plane stopped acknowledging its pings.
+    Unacknowledged(StarId),
     Daemon(DaemonError),
 }
 
 /// Why opening a session did not work.
 enum Refusal {
-    /// Worth retrying, avoiding `node` if one is named.
+    /// Worth retrying, avoiding the node or Control Plane `avoid` names.
     Transient {
         problem: Problem,
-        node: Option<StarId>,
+        avoid: Option<StarId>,
     },
     /// Not worth retrying.
     Lasting(Problem),
@@ -414,6 +416,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                                 problem: Problem::new(problem::Kind::Lost, reason),
                             });
                         }
+                        Exit::Unacknowledged(cp) => self.unacknowledged(cp, live, &mut avoid),
                         Exit::Closed(reason) => {
                             let lived = started.elapsed();
                             let stop = self
@@ -452,9 +455,12 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     self.off(State::Failed { problem }).await;
                     return commands.recv().await;
                 }
-                Err(Refusal::Transient { problem, node }) => {
+                Err(Refusal::Transient {
+                    problem,
+                    avoid: star,
+                }) => {
                     tracing::warn!("no session: {}", problem.detail);
-                    avoid.extend(node);
+                    avoid.extend(star);
                     self.set(State::Holding { problem });
                     let wait = BACKOFF[attempt.min(BACKOFF.len() - 1)];
                     attempt += 1;
@@ -530,6 +536,22 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         Ok(())
     }
 
+    /// Gives up a session whose Control Plane `cp` stopped acknowledging its
+    /// pings, which would soon cost the node its pay and the session its
+    /// node. The next attempt goes through another Control Plane; the person
+    /// sees only a reconnect.
+    fn unacknowledged(&self, cp: StarId, live: Live, avoid: &mut HashSet<StarId>) {
+        tracing::warn!(%cp, "the Control Plane stopped acknowledging");
+        avoid.insert(cp);
+        live.end();
+        self.set(State::Holding {
+            problem: Problem::new(
+                problem::Kind::Rerouting,
+                format!("Control Plane {cp} stopped acknowledging"),
+            ),
+        });
+    }
+
     /// Leaves a live session because `command` arrived. A disconnect takes
     /// the tunnel and the guard down first — the person gets their network
     /// back at once — and the session is ended in the background, which may
@@ -563,6 +585,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         // Plane's list. Asking one Control Plane for a country fails whenever
         // the country's nodes are connected to another.
         let route = self.route(settings, avoid).await?;
+        let entry_cp = route.first().map(|entry| entry.cp);
         let mut options = ConnectOptions::new().access(settings.access);
         if let Some(cover) = &settings.cover {
             options = options.cover(cover.clone());
@@ -576,7 +599,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .singula
             .connect(&*self.wallet, options, meter)
             .await
-            .map_err(|e| refusal(&e, &self.clock()))?;
+            .map_err(|e| match entry_cp {
+                Some(cp) => refusal_at(&e, &self.clock(), cp),
+                None => refusal(&e, &self.clock()),
+            })?;
         let node = connection.node();
         let tunnel = connection.tunnel();
         let address = match tunnel.address.parse::<Ipv4Addr>() {
@@ -632,7 +658,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         if offered.is_empty() {
             return Err(Refusal::Transient {
                 problem: Problem::new(problem::Kind::Offline, "no Control Plane listed its nodes"),
-                node: None,
+                avoid: None,
             });
         }
         let wanted = Wanted {
@@ -661,13 +687,13 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .singula
             .connect(&*self.wallet, options, meter)
             .await
-            .map_err(|e| match refusal(&e, &self.clock()) {
+            .map_err(|e| match refusal_at(&e, &self.clock(), pick.cp) {
                 Refusal::Transient {
                     problem,
-                    node: None,
+                    avoid: None,
                 } => Refusal::Transient {
                     problem,
-                    node: Some(pick.node),
+                    avoid: Some(pick.node),
                 },
                 other => other,
             })?;
@@ -768,6 +794,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                 command = commands.recv() => return Exit::Command(command),
                 event = next_event(&mut live.connections) => match event {
                     Some(Event::Ended(EndReason::ClosedByNetwork(reason))) => return Exit::Closed(reason),
+                    Some(Event::Ended(EndReason::Unacknowledged { control_plane })) => {
+                        return Exit::Unacknowledged(control_plane);
+                    }
                     None | Some(Event::Ended(_)) => return Exit::Lost("a session ended".into()),
                     Some(Event::PingFailed { in_a_row, .. }) if in_a_row >= PINGS_TO_CHECK => {
                         (!self.verify(live.exit_control_plane()).await)
@@ -901,12 +930,25 @@ fn refusal(e: &ClientError, clock: &Clock) -> Refusal {
         // the protocol requires; another node may.
         ClientError::NodeAnswer { node, .. } => Refusal::Transient {
             problem,
-            node: Some(*node),
+            avoid: Some(*node),
         },
         _ => Refusal::Transient {
             problem,
-            node: None,
+            avoid: None,
         },
+    }
+}
+
+/// [`refusal`] for a session asked of Control Plane `cp`, which is avoided
+/// next time if it admits no new sessions: it closes admission while its
+/// own settlement is behind, and another Control Plane's node will do.
+fn refusal_at(e: &ClientError, clock: &Clock, cp: StarId) -> Refusal {
+    match e {
+        ClientError::NotAdmitting => Refusal::Transient {
+            problem: Problem::of_client(e, clock),
+            avoid: Some(cp),
+        },
+        _ => refusal(e, clock),
     }
 }
 
@@ -914,7 +956,7 @@ fn refusal(e: &ClientError, clock: &Clock) -> Refusal {
 fn unresolved(node: StarId) -> Refusal {
     Refusal::Transient {
         problem: Problem::new(problem::Kind::Node, "the node's address does not resolve"),
-        node: Some(node),
+        avoid: Some(node),
     }
 }
 
@@ -922,7 +964,7 @@ fn unresolved(node: StarId) -> Refusal {
 fn silent(node: StarId) -> Refusal {
     Refusal::Transient {
         problem: Problem::new(problem::Kind::Node, "the node does not carry traffic"),
-        node: Some(node),
+        avoid: Some(node),
     }
 }
 

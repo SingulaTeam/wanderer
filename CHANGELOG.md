@@ -6,6 +6,25 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+Connects to the Singula network's Control Planes from 2026-12-07 on, which
+settle the shared journal on chain. Wanderer 0.5 no longer connects to them.
+
+### Changed
+
+- Connections run on the journal settlement (Singula Rust SDK 0.3.0): the
+  Control Plane a connection was opened at acknowledges each of its pings,
+  and the node is paid from those acknowledgements.
+- When a connection's Control Plane stops acknowledging it, Wanderer
+  reconnects through another Control Plane. When a Control Plane admits no
+  new connections for now, Wanderer takes a node at another one. Meanwhile
+  the app says it is moving the connection to another part of the network.
+
+### Security
+
+- `pin-project-lite` 0.2.17 → 0.2.19: 0.2.17 was yanked.
+
 ## [0.5.1] - 2026-11-25
 
 ### Security
@@ -84,7 +103,8 @@ All notable changes to Wanderer are recorded here. The format follows
 
 0.1.0 to 0.4.3 were released before the repository was public.
 
-[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/SingulaTeam/wanderer/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/SingulaTeam/wanderer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/SingulaTeam/wanderer/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/SingulaTeam/wanderer/releases/tag/v0.4.4

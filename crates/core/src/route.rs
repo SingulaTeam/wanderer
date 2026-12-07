@@ -75,8 +75,10 @@ pub struct Gap {
     pub only_same_operator: bool,
 }
 
-/// The nodes for `wanted`, the least loaded that fit; nodes in `avoid` failed
-/// lately and are taken only when nothing else fits.
+/// The nodes for `wanted`, the least loaded that fit. Stars in `avoid` failed
+/// lately — a node that did not carry traffic, or a Control Plane that did
+/// not admit or stopped acknowledging — and a node they name or hold is
+/// taken only when nothing else fits.
 ///
 /// # Errors
 ///
@@ -90,7 +92,7 @@ pub fn choose<H: std::hash::BuildHasher>(
     // Shuffled first, so nodes that rank the same take turns.
     order.shuffle(&mut rand::rng());
     order.sort_by(|a, b| {
-        let failed = |o: &Offered| avoid.contains(&o.node);
+        let failed = |o: &Offered| avoid.contains(&o.node) || avoid.contains(&o.cp);
         failed(a)
             .cmp(&failed(b))
             .then(rank(a.load).cmp(&rank(b.load)))
@@ -352,5 +354,17 @@ mod tests {
         assert_eq!(nodes(&route), [20]);
         let avoid = HashSet::from([StarId(10), StarId(20)]);
         assert!(choose(&wanted(&[None], false), &offered, &avoid).is_ok());
+    }
+
+    #[test]
+    fn a_failed_control_planes_nodes_go_last() {
+        // Control Plane 1 stopped acknowledging; its node is the least loaded.
+        let offered = [
+            offered(1, 1, 10, 1, "DE", 0.0),
+            offered(2, 2, 20, 2, "DE", 0.9),
+        ];
+        let avoid = HashSet::from([StarId(1)]);
+        let route = choose(&wanted(&[None], false), &offered, &avoid).unwrap();
+        assert_eq!(nodes(&route), [20]);
     }
 }
