@@ -63,6 +63,9 @@ pub enum Kind {
     Node,
     /// The connection was lost; reconnecting.
     Lost,
+    /// A Control Plane admits no new sessions, or stopped acknowledging a
+    /// session's pings; the connection moves to another.
+    Rerouting,
     /// No nodes fit the route the person asked for.
     Route,
     /// The Wanderer service is not running or failed.
@@ -108,6 +111,7 @@ impl Problem {
             | ClientError::Chain(_) => Kind::Offline,
             ClientError::NotRegistered => Kind::NoSubscription,
             ClientError::NoFreeSlot => Kind::NoFreeSlot,
+            ClientError::NotAdmitting => Kind::Rerouting,
             ClientError::NodeAnswer { .. } => Kind::Node,
             ClientError::Store(_) => Kind::Storage,
             ClientError::Refused { message, .. } => match reverted(message) {

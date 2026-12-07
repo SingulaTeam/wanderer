@@ -213,6 +213,7 @@ export const en = {
 		paused: (_: string | null) => 'The protocol is paused for maintenance. Try again later.',
 		node: (_: string | null) => 'The node could not carry the connection. Trying another.',
 		lost: (_: string | null) => 'The connection was lost.',
+		rerouting: (_: string | null) => 'This part of the network is not taking the connection now. Moving to another.',
 		route: (_: string | null) => 'No nodes fit the route. Change it and connect again.',
 		service: (_: string | null) => 'The Wanderer service is not running. Restart it: sudo systemctl restart wandererd',
 		storage: (_: string | null) => 'The app cannot save its data. Check the free disk space.',

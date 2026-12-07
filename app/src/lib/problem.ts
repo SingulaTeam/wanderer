@@ -17,6 +17,7 @@ export type ProblemKind =
 	| 'paused'
 	| 'node'
 	| 'lost'
+	| 'rerouting'
 	| 'route'
 	| 'service'
 	| 'storage'

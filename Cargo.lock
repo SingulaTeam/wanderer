@@ -4295,9 +4295,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -5661,8 +5661,8 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "singula"
-version = "0.2.3"
-source = "git+https://github.com/SingulaTeam/rust-sdk?tag=v0.2.3#39dba0c9ade2293be6d58559c6f1f1f221b6911c"
+version = "0.3.0"
+source = "git+https://github.com/SingulaTeam/rust-sdk?tag=v0.3.0#bba26146b2ed666abaf5806798b4039efd0b4eae"
 dependencies = [
  "aes-gcm",
  "alloy-primitives",
@@ -7006,7 +7006,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-app"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7026,7 +7026,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rand 0.9.5",
  "serde",
@@ -7040,7 +7040,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-daemon"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rand 0.9.5",
  "rustix",
@@ -7057,7 +7057,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-tunnel"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
