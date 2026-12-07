@@ -6,6 +6,22 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+Right keys are Ed25519 (Singula Rust SDK 0.4.0). Control Planes from
+singula-star f243d1e on take them; earlier ones do not.
+
+### Changed
+
+- The key each slot's day is delegated to is Ed25519, and every key and
+  signature Wanderer sends names its scheme.
+- A slot that used a wallet delegation asks the wallet to sign it once
+  more: delegations kept by 0.6 are of the old key type.
+
+### Security
+
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ## [0.6.0] - 2026-12-07
 
 Connects to the Singula network's Control Planes from 2026-12-07 on, which
@@ -103,7 +119,8 @@ settle the shared journal on chain. Wanderer 0.5 no longer connects to them.
 
 0.1.0 to 0.4.3 were released before the repository was public.
 
-[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/SingulaTeam/wanderer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/SingulaTeam/wanderer/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/SingulaTeam/wanderer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/SingulaTeam/wanderer/compare/v0.4.4...v0.5.0
