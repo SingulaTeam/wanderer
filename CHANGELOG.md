@@ -6,6 +6,22 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-16
+
+The first published build of 0.8.0's changes: 0.8.0 was tagged, but its
+Windows package did not build, and nothing was released.
+
+### Changed
+
+- Singula Rust SDK 0.5.1. An identity registered after activation joins the
+  subscriber set rights are proven against; Wanderer registers identities at
+  activation, which was not affected.
+
+### Fixed
+
+- The Windows package builds again: fetching Xray and Wintun no longer needs
+  `unzip`, which GitHub's Windows runners stopped shipping.
+
 ## [0.8.0] - 2026-12-16
 
 Sessions settle directly on chain, five minutes at a time (Singula Rust SDK
@@ -156,7 +172,9 @@ settle the shared journal on chain. Wanderer 0.5 no longer connects to them.
 
 0.1.0 to 0.4.3 were released before the repository was public.
 
-[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/SingulaTeam/wanderer/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/SingulaTeam/wanderer/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/SingulaTeam/wanderer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/SingulaTeam/wanderer/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/SingulaTeam/wanderer/compare/v0.5.0...v0.5.1

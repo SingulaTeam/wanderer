@@ -19,6 +19,22 @@ fetch() { # url archive sha256
 	echo "$3  $2" | sha256sum -c -
 }
 
+# take archive member dir: one file of a zip into dir, without its path.
+# unzip where there is one; PowerShell's Expand-Archive where there is none,
+# as in the Git Bash of GitHub's Windows runners.
+take() {
+	if command -v unzip >/dev/null; then
+		unzip -o -q -j "$1" "$2" -d "$3"
+		return
+	fi
+	local tmp
+	tmp="$(mktemp -d)"
+	powershell.exe -NoProfile -NonInteractive -Command \
+		"Expand-Archive -Force -LiteralPath '$(cygpath -w "$1")' -DestinationPath '$(cygpath -w "$tmp")'"
+	cp "$tmp/$2" "$3/"
+	rm -rf "$tmp"
+}
+
 case "${1:-linux}" in
 linux)
 	OUT="$ROOT/target/xray"
@@ -26,7 +42,7 @@ linux)
 	fetch "https://github.com/XTLS/Xray-core/releases/download/$VERSION/Xray-linux-64.zip" \
 		"$OUT/Xray-linux-64.zip" \
 		0eec3ed4163c273d8c8bf821f7d219e257921cf584aa3fb970715e458e631978
-	unzip -o -q "$OUT/Xray-linux-64.zip" xray -d "$OUT"
+	take "$OUT/Xray-linux-64.zip" xray "$OUT"
 	chmod 755 "$OUT/xray"
 	"$OUT/xray" version | head -1
 	;;
@@ -36,12 +52,12 @@ windows)
 	fetch "https://github.com/XTLS/Xray-core/releases/download/$VERSION/Xray-windows-64.zip" \
 		"$OUT/Xray-windows-64.zip" \
 		fc58c39ee2f2717b4c54d28d374362389e5319b20ae44aea76ea45a5243ec827
-	unzip -o -q "$OUT/Xray-windows-64.zip" xray.exe -d "$OUT"
+	take "$OUT/Xray-windows-64.zip" xray.exe "$OUT"
 	# Xray's TUN on Windows is Wintun, loaded from beside xray.exe.
 	fetch https://www.wintun.net/builds/wintun-0.14.1.zip \
 		"$OUT/wintun-0.14.1.zip" \
 		07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
-	unzip -o -q -j "$OUT/wintun-0.14.1.zip" wintun/bin/amd64/wintun.dll -d "$OUT"
+	take "$OUT/wintun-0.14.1.zip" wintun/bin/amd64/wintun.dll "$OUT"
 	ls -l "$OUT/xray.exe" "$OUT/wintun.dll"
 	;;
 *)
