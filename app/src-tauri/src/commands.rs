@@ -49,6 +49,40 @@ pub(crate) async fn connect(core: Shared<'_>) -> Result<(), String> {
     core.connect().await
 }
 
+/// Brings up a connection someone shared, from its link.
+#[tauri::command]
+pub(crate) async fn join(core: Shared<'_>, link: String) -> Result<(), Problem> {
+    core.join(&link).await
+}
+
+/// The running connection as a link and a QR code, while it can be shared.
+#[tauri::command]
+pub(crate) async fn share(core: Shared<'_>) -> Result<Option<crate::core::SharedLink>, ()> {
+    Ok(core.share().await)
+}
+
+/// The machine's private addresses, where the proxy for the local network
+/// may listen.
+#[tauri::command]
+pub(crate) fn lan_addresses() -> Vec<String> {
+    crate::core::lan_addresses()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// A new password for the proxy for the local network.
+#[tauri::command]
+pub(crate) fn new_password() -> String {
+    crate::core::new_password()
+}
+
+/// `text` as a QR code, an SVG document.
+#[tauri::command]
+pub(crate) fn qr_code(text: String) -> Option<String> {
+    crate::core::qr_code(&text)
+}
+
 #[tauri::command]
 pub(crate) async fn disconnect(core: Shared<'_>) -> Result<(), ()> {
     core.disconnect().await;

@@ -32,12 +32,17 @@
 //! whole chain is rebuilt. Each hop holds one of the subscription's slots,
 //! so a route has at most as many hops as the subscription has slots.
 //!
-//! The network may close a session itself: idle too long, its pings lost,
-//! its node no longer counting time, another device on its slot. Wanderer
-//! reconnects as for a lost tunnel, avoiding the node when the node is to
-//! blame, and says what happened once connected again — except when every
-//! slot has been closed in turn for the person's other devices, when it
-//! stops rather than take a slot from them.
+//! The network may close a session itself: its pings lost, another device on
+//! its slot, its traffic over the network's limit. Wanderer reconnects as for
+//! a lost tunnel and says what happened once connected again — except when
+//! every slot has been lost in turn to the person's other devices, when it
+//! stops rather than take a slot from them. Another device on the slot shows
+//! as acknowledgements that stop: the SDK then tries the other slots first.
+//!
+//! A connection can be shared: [`Handle::share`] is a link to the running
+//! chain, and another device brings it up with [`Handle::join`]. That device
+//! opens no session and pings nothing; the chain is this one's, and ends when
+//! it does.
 //!
 //! "Carries traffic" is checked, not assumed: once Xray is up, the Control
 //! Plane is asked for its health through the tunnel. That answer has crossed
@@ -48,7 +53,7 @@
 use std::collections::HashSet;
 use std::future::Future as _;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -58,19 +63,20 @@ use singula::chain::{Clock, HttpRpc};
 use singula::client::store::Store;
 use singula::client::wallet::Wallet;
 use singula::client::{
-    Access, ClientError, ConnectOptions, Connection, Country, EndReason, Event, Singula, Traffic,
+    Access, ClientError, ConnectOptions, Connection, Country, EndReason, Event, Singula,
 };
 use singula::journal::CloseReason;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use wanderer_tunnel::ipc;
-use wanderer_tunnel::{EarlyExit, GuardPolicy, Hop, Resolver, TunnelPlan};
+use wanderer_tunnel::{EarlyExit, GuardPolicy, Hop, LanProxy, Resolver, TunnelPlan};
 
 use crate::daemon::DaemonError;
 use crate::engine::Engine;
 use crate::problem::{self, Notice, Problem};
 use crate::reach::Reach;
 use crate::route::{self, Owners, Pick, Wanted};
+use crate::share;
 use crate::transport::{Candidate, Choice, Kind, Offer};
 
 /// How long the Control Plane has to answer through a new tunnel.
@@ -84,7 +90,7 @@ const CHECKS_TO_LOSE: u32 = 2;
 /// Failed pings in a row that call for an end-to-end check now.
 const PINGS_TO_CHECK: u32 = 2;
 /// How long a session must have run for another device's hold on its slot
-/// to count as settled: overlaps after that start a fresh count.
+/// to count as settled: slots lost after that start a fresh count.
 const OVERLAP_SETTLED: Duration = Duration::from_secs(10 * 60);
 /// Waits between attempts to open a session, growing to the last.
 const BACKOFF: [Duration; 6] = [
@@ -95,6 +101,15 @@ const BACKOFF: [Duration; 6] = [
     Duration::from_secs(15),
     Duration::from_secs(30),
 ];
+
+/// Bytes through the tunnel, as the daemon counts them on its interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Traffic {
+    /// Bytes sent.
+    pub up: u64,
+    /// Bytes received.
+    pub down: u64,
+}
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +130,9 @@ pub struct Settings {
     pub allow_lan: bool,
     /// Where DNS is asked, through the tunnel.
     pub resolver: Resolver,
+    /// A proxy into the tunnel for other devices on the local network. The
+    /// local network must then stay reachable: `allow_lan` is set with it.
+    pub lan_proxy: Option<LanProxy>,
 }
 
 /// Where the connection is, for the UI.
@@ -164,6 +182,8 @@ pub struct Noticed {
 
 enum Command {
     Connect(Settings),
+    /// Bring up a chain another device shared.
+    Join(Box<TunnelPlan>, Settings),
     Disconnect,
 }
 
@@ -173,12 +193,38 @@ pub struct Handle {
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<State>,
     traffic: watch::Receiver<Traffic>,
+    shared: watch::Receiver<Option<TunnelPlan>>,
 }
 
 impl Handle {
     /// Connects with `settings`, or reconnects with them if connected.
     pub async fn connect(&self, settings: Settings) {
         let _ = self.commands.send(Command::Connect(settings)).await;
+    }
+
+    /// Brings up the chain a shared link names, with `settings`' DNS and
+    /// local network; its route and transport are the sharer's.
+    ///
+    /// # Errors
+    ///
+    /// Returns the link's [`share::ShareError`] if it cannot be read.
+    pub async fn join(&self, link: &str, settings: Settings) -> Result<(), share::ShareError> {
+        let plan = share::read(link, settings.resolver.clone())?;
+        let _ = self
+            .commands
+            .send(Command::Join(Box::new(plan), settings))
+            .await;
+        Ok(())
+    }
+
+    /// A link to the running chain for another device, while connected on
+    /// this device's own sessions; `None` otherwise.
+    #[must_use]
+    pub fn share(&self) -> Option<String> {
+        let plan = self.shared.borrow().clone()?;
+        share::link(&plan)
+            .inspect_err(|e| tracing::warn!("cannot share the chain: {e}"))
+            .ok()
     }
 
     /// Disconnects, removing the guard.
@@ -215,6 +261,7 @@ where
     let (commands, rx) = mpsc::channel(8);
     let (state_tx, state) = watch::channel(State::Disconnected);
     let (traffic_tx, traffic) = watch::channel(Traffic { up: 0, down: 0 });
+    let (shared_tx, shared) = watch::channel(None);
     let supervisor = Supervisor {
         singula,
         wallet,
@@ -222,7 +269,7 @@ where
         daemon,
         state: state_tx,
         traffic: traffic_tx,
-        total: Arc::new(Mutex::new(Traffic { up: 0, down: 0 })),
+        shared: shared_tx,
         worked: None,
         owners: Owners::default(),
         notice: None,
@@ -232,6 +279,7 @@ where
         commands,
         state,
         traffic,
+        shared,
     }
 }
 
@@ -242,8 +290,9 @@ struct Supervisor<S, W, E> {
     daemon: E,
     state: watch::Sender<State>,
     traffic: watch::Sender<Traffic>,
-    /// The daemon's count, shared with the sessions' meters.
-    total: Arc<Mutex<Traffic>>,
+    /// The running chain, while it is this device's own and up: what a
+    /// shared link names.
+    shared: watch::Sender<Option<TunnelPlan>>,
     /// The transport that carried traffic last.
     worked: Option<Kind>,
     /// Stars' owners, for routes.
@@ -278,6 +327,15 @@ impl Live {
 
     fn nodes(&self) -> Vec<StarId> {
         self.connections.iter().map(Connection::node).collect()
+    }
+
+    /// `entry` with the hops after it, and what `settings` asks of this
+    /// device: its DNS and its proxy for the local network.
+    fn device_plan(&self, entry: TunnelPlan, reach: &Reach, settings: &Settings) -> TunnelPlan {
+        let mut plan = self.plan(entry, reach);
+        plan.resolver.clone_from(&settings.resolver);
+        plan.lan_proxy.clone_from(&settings.lan_proxy);
+        plan
     }
 
     /// `entry` with the hops after it.
@@ -353,6 +411,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         while let Some(command) = next.take() {
             next = match command {
                 Command::Connect(settings) => self.session(settings, &mut commands).await,
+                Command::Join(plan, settings) => self.join(*plan, &settings, &mut commands).await,
                 Command::Disconnect => {
                     self.off(State::Disconnected).await;
                     commands.recv().await
@@ -382,7 +441,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let mut avoid = HashSet::new();
         let mut attempt = 0;
         let mut connected_before = false;
-        // Sessions in a row another device's hold on their slot closed.
+        // Sessions in a row lost to another device's hold on their slot.
         let mut overlaps = 0;
         loop {
             let opened = self.open(&settings, &guard, &avoid).await;
@@ -416,13 +475,12 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                                 problem: Problem::new(problem::Kind::Lost, reason),
                             });
                         }
-                        Exit::Unacknowledged(cp) => self.unacknowledged(cp, live, &mut avoid),
-                        Exit::Closed(reason) => {
+                        ended @ (Exit::Unacknowledged(_) | Exit::Closed(_)) => {
                             let lived = started.elapsed();
-                            let stop = self
-                                .closed(reason, live, lived, &mut overlaps, &mut avoid, &settings)
-                                .await;
-                            if let Err(problem) = stop {
+                            let slots = (&mut overlaps, &mut avoid);
+                            if let Err(problem) =
+                                self.ended(ended, live, lived, slots, &settings).await
+                            {
                                 self.off(State::Failed { problem }).await;
                                 return commands.recv().await;
                             }
@@ -494,38 +552,46 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .map_err(|e| Problem::of_daemon(&e))
     }
 
+    /// Deals with a live session that ended after `lived` because its
+    /// acknowledgements stopped or the network closed it; `Err` to stop.
+    async fn ended(
+        &mut self,
+        ended: Exit,
+        live: Live,
+        lived: Duration,
+        (overlaps, avoid): (&mut usize, &mut HashSet<StarId>),
+        settings: &Settings,
+    ) -> Result<(), Problem> {
+        match ended {
+            Exit::Unacknowledged(cp) => {
+                self.unacknowledged(cp, live, lived, overlaps, avoid, settings)
+                    .await
+            }
+            Exit::Closed(reason) => self.closed(reason, live, lived, overlaps, settings).await,
+            _ => {
+                live.end();
+                Ok(())
+            }
+        }
+    }
+
     /// Deals with a session the network closed for `reason` after `lived`:
-    /// avoids its node when the node is to blame, keeps what to tell the
-    /// person once connected again, and stops — `Err` — when every slot has
-    /// been closed in turn for another device, since trying on would only
-    /// take a slot from it.
+    /// keeps what to tell the person once connected again, and stops —
+    /// `Err` — when every slot has been lost in turn to another device,
+    /// since trying on would only take a slot from it.
     async fn closed(
         &mut self,
         reason: CloseReason,
         live: Live,
         lived: Duration,
         overlaps: &mut usize,
-        avoid: &mut HashSet<StarId>,
         settings: &Settings,
     ) -> Result<(), Problem> {
         tracing::warn!("the network closed a session: {reason}");
-        if lived >= OVERLAP_SETTLED {
-            *overlaps = 0;
-        }
-        if reason == CloseReason::Overlap {
-            *overlaps += 1;
-        }
         let notice = Notice::of_close(&reason);
-        if notice.is_some_and(Notice::blames_the_node) {
-            avoid.extend(live.nodes());
-        }
         live.end();
-        if *overlaps > self.slots(settings).await {
-            return Err(Problem::new(
-                problem::Kind::AllSessionsInUse,
-                "every slot is held by another device",
-            ));
-        }
+        self.slot_lost(notice == Some(Notice::SlotTaken), lived, overlaps, settings)
+            .await?;
         self.notice = notice.map(|kind| Noticed {
             kind,
             at: singula::UnixTime::now().0,
@@ -538,18 +604,55 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
 
     /// Gives up a session whose Control Plane `cp` stopped acknowledging its
     /// pings, which would soon cost the node its pay and the session its
-    /// node. The next attempt goes through another Control Plane; the person
-    /// sees only a reconnect.
-    fn unacknowledged(&self, cp: StarId, live: Live, avoid: &mut HashSet<StarId>) {
+    /// node: another device's session on the slot, most likely, or a
+    /// failing Control Plane. The next attempt takes another slot first and
+    /// goes through another Control Plane; the person sees only a reconnect,
+    /// unless every slot has been lost in turn to other devices.
+    async fn unacknowledged(
+        &mut self,
+        cp: StarId,
+        live: Live,
+        lived: Duration,
+        overlaps: &mut usize,
+        avoid: &mut HashSet<StarId>,
+        settings: &Settings,
+    ) -> Result<(), Problem> {
         tracing::warn!(%cp, "the Control Plane stopped acknowledging");
         avoid.insert(cp);
         live.end();
+        self.slot_lost(true, lived, overlaps, settings).await?;
         self.set(State::Holding {
             problem: Problem::new(
                 problem::Kind::Rerouting,
                 format!("Control Plane {cp} stopped acknowledging"),
             ),
         });
+        Ok(())
+    }
+
+    /// Counts a session that ended after `lived`, `taken` if another device
+    /// most likely took its slot; `Err` once more have been taken in a row
+    /// than the subscription has slots.
+    async fn slot_lost(
+        &self,
+        taken: bool,
+        lived: Duration,
+        overlaps: &mut usize,
+        settings: &Settings,
+    ) -> Result<(), Problem> {
+        if lived >= OVERLAP_SETTLED {
+            *overlaps = 0;
+        }
+        if taken {
+            *overlaps += 1;
+        }
+        if *overlaps > self.slots(settings).await {
+            return Err(Problem::new(
+                problem::Kind::AllSessionsInUse,
+                "every slot is held by another device",
+            ));
+        }
+        Ok(())
     }
 
     /// Leaves a live session because `command` arrived. A disconnect takes
@@ -594,10 +697,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             options = options.control_plane(entry.cp).node(entry.node);
         }
 
-        let meter = self.meter();
         let connection = self
             .singula
-            .connect(&*self.wallet, options, meter)
+            .connect(&*self.wallet, options)
             .await
             .map_err(|e| match entry_cp {
                 Some(cp) => refusal_at(&e, &self.clock(), cp),
@@ -682,10 +784,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .control_plane(pick.cp)
             .node(pick.node)
             .exit_leg();
-        let meter = self.meter();
         let connection = self
             .singula
-            .connect(&*self.wallet, options, meter)
+            .connect(&*self.wallet, options)
             .await
             .map_err(|e| match refusal_at(&e, &self.clock(), pick.cp) {
                 Refusal::Transient {
@@ -715,7 +816,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let Some((entry, _)) = live.entry.clone() else {
             return Err(silent(pick.node));
         };
-        let plan = live.plan(entry, &self.reach);
+        let plan = live.device_plan(entry, &self.reach, settings);
         if let Err(e) = self.daemon.connect(&plan, guard).await {
             return Err(Refusal::Lasting(Problem::of_daemon(&e)));
         }
@@ -737,8 +838,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     ) -> Result<bool, DaemonError> {
         let candidates = live.offer.plans(live.node, settings.transport, self.worked);
         for Candidate { cover, plan } in candidates {
-            let mut whole = live.plan(plan.clone(), &self.reach);
-            whole.resolver.clone_from(&settings.resolver);
+            let whole = live.device_plan(plan.clone(), &self.reach, settings);
             match self.daemon.connect(&whole, guard).await {
                 Ok(_) => {}
                 Err(DaemonError::Refused { message, .. }) => {
@@ -765,6 +865,8 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let Some((plan, cover)) = &live.entry else {
             return;
         };
+        self.shared
+            .send_replace(Some(live.plan(plan.clone(), &self.reach)));
         self.set(State::Connected {
             nodes: live.nodes().iter().map(|n| n.0).collect(),
             transport: Kind::from(&plan.transport),
@@ -846,17 +948,115 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
     }
 
+    /// Brings up a chain another device shared and keeps it until a command
+    /// ends it or it stops carrying traffic; returns that command, or the
+    /// next one once it has stopped. Nothing is retried: the sessions are
+    /// the sharer's, and only the sharer can open new ones.
+    async fn join(
+        &mut self,
+        mut plan: TunnelPlan,
+        settings: &Settings,
+        commands: &mut mpsc::Receiver<Command>,
+    ) -> Option<Command> {
+        let guard = self.reach.guard(settings.allow_lan);
+        self.notice = None;
+        self.set(State::Connecting);
+        plan.resolver.clone_from(&settings.resolver);
+        plan.lan_proxy.clone_from(&settings.lan_proxy);
+        if let Err(e) = self.daemon.connect(&plan, &guard).await {
+            self.off(State::Failed {
+                problem: Problem::of_daemon(&e),
+            })
+            .await;
+            return commands.recv().await;
+        }
+        if !self.verify_any().await {
+            return self
+                .shared_ended("the shared connection carries no traffic", commands)
+                .await;
+        }
+        tracing::info!(hops = 1 + plan.onward.len(), "joined a shared connection");
+        let connected = State::Connected {
+            nodes: Vec::new(),
+            transport: Kind::from(&plan.transport),
+            cover: plan.reality.server_name.clone(),
+            notice: None,
+        };
+        self.set(connected);
+        // Not this device's sessions: nothing to share on.
+        self.shared.send_replace(None);
+
+        let mut poll = tokio::time::interval(POLL_EVERY);
+        let mut check = tokio::time::interval(CHECK_EVERY);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        check.reset();
+        let mut failed_checks = 0;
+        let lost = loop {
+            tokio::select! {
+                command = commands.recv() => {
+                    if matches!(command, Some(Command::Disconnect) | None) {
+                        self.off(State::Disconnected).await;
+                    }
+                    return command;
+                }
+                _ = poll.tick() => match self.daemon.status().await {
+                    Ok(status) if status.state == ipc::State::Up => self.count(status.traffic),
+                    Ok(status) => break status.xray_exit.unwrap_or_else(|| "the tunnel stopped".into()),
+                    Err(e) => {
+                        self.off(State::Failed { problem: Problem::of_daemon(&e) }).await;
+                        return commands.recv().await;
+                    }
+                },
+                _ = check.tick() => {
+                    if self.verify_any().await {
+                        failed_checks = 0;
+                    } else {
+                        failed_checks += 1;
+                        if failed_checks >= CHECKS_TO_LOSE {
+                            break "no traffic gets through the shared connection".to_owned();
+                        }
+                    }
+                }
+            }
+        };
+        self.shared_ended(&lost, commands).await
+    }
+
+    /// Stops a shared connection that no longer carries traffic, removing
+    /// the guard, and waits for the next command.
+    async fn shared_ended(
+        &mut self,
+        why: &str,
+        commands: &mut mpsc::Receiver<Command>,
+    ) -> Option<Command> {
+        tracing::warn!("the shared connection ended: {why}");
+        self.off(State::Failed {
+            problem: Problem::new(problem::Kind::SharedEnded, why),
+        })
+        .await;
+        commands.recv().await
+    }
+
+    /// Whether any Control Plane answers through the tunnel: the chain is
+    /// someone else's, so which one serves its last hop is not known here.
+    async fn verify_any(&self) -> bool {
+        for cp in self.reach.stars().into_iter().take(3) {
+            if self.verify(cp).await {
+                return true;
+            }
+        }
+        false
+    }
+
     /// How many slots the subscription has: how many sessions it can hold at
     /// once. Without an answer, as many as a route can have, and the Control
     /// Planes decide.
     async fn slots(&self, settings: &Settings) -> usize {
-        if settings.access != Access::Anonymous {
-            return usize::MAX;
-        }
         self.singula
-            .identities(&*self.wallet)
+            .slots(&*self.wallet, settings.access)
             .await
-            .map_or(usize::MAX, |slots| slots.len())
+            .unwrap_or(usize::MAX)
     }
 
     /// Whether the Control Plane answers through the tunnel.
@@ -879,26 +1079,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         false
     }
 
-    /// The meter a new session counts from: the daemon's count, from now.
-    fn meter(&self) -> impl Fn() -> Traffic + Send + Sync + 'static {
-        let total = Arc::clone(&self.total);
-        let start = *total.lock().unwrap_or_else(PoisonError::into_inner);
-        move || {
-            let now = *total.lock().unwrap_or_else(PoisonError::into_inner);
-            Traffic {
-                up: now.up.saturating_sub(start.up),
-                down: now.down.saturating_sub(start.down),
-            }
-        }
-    }
-
     fn count(&self, traffic: ipc::Traffic) {
-        let traffic = Traffic {
+        self.traffic.send_replace(Traffic {
             up: traffic.up,
             down: traffic.down,
-        };
-        *self.total.lock().unwrap_or_else(PoisonError::into_inner) = traffic;
-        self.traffic.send_replace(traffic);
+        });
     }
 
     /// Removes the guard and the tunnel, and says why.
@@ -910,6 +1095,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     }
 
     fn set(&self, state: State) {
+        if !matches!(state, State::Connected { .. }) {
+            self.shared.send_replace(None);
+        }
         self.state.send_if_modified(|current| {
             let changed = *current != state;
             *current = state;

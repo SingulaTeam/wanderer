@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 use wanderer_tunnel::xray::{Host, config};
-use wanderer_tunnel::{EarlyExit, Hop, Reality, Resolver, Transport, TunnelPlan};
+use wanderer_tunnel::{EarlyExit, Hop, LanProxy, Reality, Resolver, Transport, TunnelPlan};
 
 fn plan(transport: Transport) -> TunnelPlan {
     TunnelPlan {
@@ -27,6 +27,7 @@ fn plan(transport: Transport) -> TunnelPlan {
         onward: Vec::new(),
         early_exits: Vec::new(),
         resolver: Resolver::default(),
+        lan_proxy: None,
     }
 }
 
@@ -34,6 +35,17 @@ fn plan(transport: Transport) -> TunnelPlan {
 fn plain_dns(transport: Transport) -> TunnelPlan {
     let mut p = plan(transport);
     p.resolver = Resolver::parse("8.8.8.8").unwrap();
+    p
+}
+
+/// `plan` with a proxy for the local network.
+fn lan_proxy(transport: Transport) -> TunnelPlan {
+    let mut p = plan(transport);
+    p.lan_proxy = Some(LanProxy {
+        listen: "192.168.1.20:1080".parse().unwrap(),
+        user: "wanderer".into(),
+        password: "s3cretPassw0rd".into(),
+    });
     p
 }
 
@@ -72,6 +84,7 @@ fn xray_accepts_both_transports() {
             plan(transport.clone()),
             chain(transport.clone()),
             plain_dns(transport.clone()),
+            lan_proxy(transport.clone()),
         ] {
             // Windows' TUN settings are checked only on Windows, where its
             // filters exist.

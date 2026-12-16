@@ -16,7 +16,6 @@ use singula::Address;
 use singula::chain::{Chain, GasOp, HttpRpc, Network, Payment, TokenId, front};
 use singula::client::store::FileStore;
 use singula::client::{Access, ControlPlaneClient, Singula};
-use singula::zk::Prover;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 use tokio::sync::{Mutex, watch};
 #[cfg(desktop)]
@@ -26,7 +25,7 @@ use wanderer_core::problem::{Kind, Problem};
 use wanderer_core::reach::{ControlPlaneReach, Reach, Resolved};
 use wanderer_core::supervisor::{self, Handle, State};
 use wanderer_core::transport::Choice;
-use wanderer_tunnel::{Resolver, ipc};
+use wanderer_tunnel::{LanProxy, Resolver, ipc};
 
 use crate::relay::Relay;
 use crate::wallet::{Pending, WebviewWallet};
@@ -70,6 +69,62 @@ pub(crate) struct Settings {
     /// every hop and setting.
     #[serde(default)]
     pub(crate) mode: Mode,
+    /// The proxy for other devices on the local network.
+    #[serde(default)]
+    pub(crate) lan_proxy: LanProxySettings,
+}
+
+/// The proxy for other devices on the local network, as the person set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LanProxySettings {
+    pub(crate) enabled: bool,
+    /// Which of the machine's private addresses it listens on.
+    pub(crate) address: Option<Ipv4Addr>,
+    /// The SOCKS5 port; HTTP is on the next one.
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) password: String,
+}
+
+/// The first port of the proxy unless the person picks another.
+const LAN_PROXY_PORT: u16 = 1080;
+
+impl Default for LanProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: None,
+            port: LAN_PROXY_PORT,
+            user: "wanderer".into(),
+            password: new_password(),
+        }
+    }
+}
+
+/// A password for the proxy: 20 letters and digits, about 119 bits.
+pub(crate) fn new_password() -> String {
+    use rand::Rng as _;
+    use rand::distr::Alphanumeric;
+    rand::rng()
+        .sample_iter(Alphanumeric)
+        .take(20)
+        .map(char::from)
+        .collect()
+}
+
+/// The machine's private IPv4 addresses, where the proxy may listen.
+pub(crate) fn lan_addresses() -> Vec<Ipv4Addr> {
+    let mut found: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// How much the app asks of the person.
@@ -110,6 +165,20 @@ impl Settings {
         {
             self.dns = None;
         }
+        // The same for the proxy: what the daemon would refuse is put right
+        // here, a password by a new one.
+        let p = &mut self.lan_proxy;
+        let fair =
+            |s: &str| (8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !fair(&p.user) {
+            p.user = LanProxySettings::default().user;
+        }
+        if !fair(&p.password) {
+            p.password = new_password();
+        }
+        if !(1024..u16::MAX - 1).contains(&p.port) {
+            p.port = LAN_PROXY_PORT;
+        }
         self
     }
 }
@@ -139,6 +208,28 @@ pub(crate) struct CountryView {
     /// to it — a node next to them and far from the Control Plane would look
     /// slow. Load is also what the network chooses by when no country is set.
     pub(crate) load: f32,
+}
+
+/// A running connection, for another device.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SharedLink {
+    /// `singula://share/…`.
+    pub(crate) link: String,
+    /// The link as a QR code, an SVG document.
+    pub(crate) qr: String,
+}
+
+/// `text` as a QR code, an SVG document; `None` if it does not fit one.
+pub(crate) fn qr_code(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)
+        .inspect_err(|e| tracing::warn!("cannot draw the QR code: {e}"))
+        .ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color<'_>>()
+            .quiet_zone(true)
+            .min_dimensions(240, 240)
+            .build(),
+    )
 }
 
 /// Whether the core can connect.
@@ -420,13 +511,9 @@ impl Core {
             reached = cached.map(|c| c.control_planes).unwrap_or_default();
         }
 
-        let prover = tokio::task::spawn_blocking(Prover::new)
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("cannot load the prover: {e}"))?;
         let store = FileStore::new(self.data.join("singula")).map_err(|e| e.to_string())?;
         let relay = self.start_relay(&reached).await;
-        let mut client = Singula::new(chain, prover, store);
+        let mut client = Singula::new(chain, store);
         // Every Control Plane at once: each choice waits on a timeout.
         let mut ways = tokio::task::JoinSet::new();
         for cp in &control_planes {
@@ -530,6 +617,28 @@ impl Core {
         let (_, handle) = session.as_ref().ok_or("sign in first")?;
         handle.connect(settings).await;
         Ok(())
+    }
+
+    /// Brings up the connection a shared link names, on this device's DNS
+    /// and local network settings.
+    pub(crate) async fn join(&self, link: &str) -> Result<(), Problem> {
+        let settings = self.supervisor_settings().await;
+        let session = self.session.lock().await;
+        let (_, handle) = session
+            .as_ref()
+            .ok_or_else(|| Problem::new(Kind::Other, "sign in first"))?;
+        handle
+            .join(link, settings)
+            .await
+            .map_err(|e| Problem::new(Kind::BadShare, e.to_string()))
+    }
+
+    /// The running connection as a link for another device, and as a QR
+    /// code of it; `None` unless connected on this device's own sessions.
+    pub(crate) async fn share(&self) -> Option<SharedLink> {
+        let link = self.session.lock().await.as_ref()?.1.share()?;
+        let qr = qr_code(&link)?;
+        Some(SharedLink { link, qr })
     }
 
     pub(crate) async fn disconnect(&self) {
@@ -789,6 +898,25 @@ impl Core {
 
     async fn supervisor_settings(&self) -> supervisor::Settings {
         let s = self.settings().await;
+        let p = &s.lan_proxy;
+        // An address the machine no longer has — it moved to another network
+        // — would stop Xray from starting: the tunnel goes up without it.
+        let lan_proxy = p
+            .enabled
+            .then_some(p.address)
+            .flatten()
+            .filter(|a| {
+                let here = lan_addresses().contains(a);
+                if !here {
+                    tracing::warn!(%a, "the proxy's address is not this machine's now; not starting it");
+                }
+                here
+            })
+            .map(|a| LanProxy {
+                listen: SocketAddrV4::new(a, p.port),
+                user: p.user.clone(),
+                password: p.password.clone(),
+            });
         supervisor::Settings {
             access: Access::Anonymous,
             route: s
@@ -799,7 +927,9 @@ impl Core {
             same_operator: s.same_operator,
             cover: s.cover.clone(),
             transport: s.transport,
-            allow_lan: s.allow_lan,
+            // The proxy's answers go back over the local network.
+            allow_lan: s.allow_lan || lan_proxy.is_some(),
+            lan_proxy,
             resolver: s
                 .dns
                 .as_deref()

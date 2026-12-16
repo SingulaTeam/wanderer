@@ -68,6 +68,11 @@ pub enum Kind {
     Rerouting,
     /// No nodes fit the route the person asked for.
     Route,
+    /// The connection someone shared stopped carrying traffic: they
+    /// disconnected, or the network closed it.
+    SharedEnded,
+    /// The shared link could not be read.
+    BadShare,
     /// The Wanderer service is not running or failed.
     Service,
     /// The app cannot keep its data.
@@ -141,17 +146,17 @@ impl Problem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Notice {
-    /// The node saw traffic its Control Planes recorded no time for; the
-    /// app moved to another node.
-    NodeStoppedCounting,
     /// The connection's pings stopped reaching the network; the app opened
     /// a new one.
     PingsLost,
-    /// The connection's credentials were used from several places; the app
-    /// opened a new connection, with new ones.
+    /// The connection's credentials were used from more places than the
+    /// network allows; the app opened a new connection, with new ones.
     SharedCredentials,
     /// Another device held the slot; the app moved to another slot.
     SlotTaken,
+    /// The connection kept over the network's traffic limit for too long;
+    /// the app opened a new one, which meets the same limit.
+    TrafficLimit,
 }
 
 impl Notice {
@@ -161,18 +166,14 @@ impl Notice {
     #[must_use]
     pub fn of_close(reason: &CloseReason) -> Option<Self> {
         match reason {
-            CloseReason::NoPings | CloseReason::PingsNotGrowing => Some(Self::PingsLost),
-            CloseReason::NodeNotGrowing => Some(Self::NodeStoppedCounting),
+            CloseReason::NoPings => Some(Self::PingsLost),
+            // The node got no acknowledged receipt for the session: most
+            // likely another device's session on the slot stopped them.
+            CloseReason::NodeNotGrowing => Some(Self::SlotTaken),
             CloseReason::SharedCredentials => Some(Self::SharedCredentials),
-            CloseReason::Overlap => Some(Self::SlotTaken),
+            CloseReason::TrafficLimit => Some(Self::TrafficLimit),
             _ => None,
         }
-    }
-
-    /// Whether the node is to blame, so the next connection should avoid it.
-    #[must_use]
-    pub fn blames_the_node(self) -> bool {
-        self == Self::NodeStoppedCounting
     }
 }
 
@@ -265,29 +266,22 @@ mod tests {
     }
 
     #[test]
-    fn says_which_closes_to_tell_and_whom_to_blame() {
+    fn says_which_closes_to_tell() {
         for (reason, notice) in [
-            (CloseReason::Idle, None),
             (CloseReason::Expired, None),
             (CloseReason::Terminated, None),
             (CloseReason::RightEnded, None),
             (CloseReason::NoPings, Some(Notice::PingsLost)),
-            (CloseReason::PingsNotGrowing, Some(Notice::PingsLost)),
-            (
-                CloseReason::NodeNotGrowing,
-                Some(Notice::NodeStoppedCounting),
-            ),
+            (CloseReason::NodeNotGrowing, Some(Notice::SlotTaken)),
             (
                 CloseReason::SharedCredentials,
                 Some(Notice::SharedCredentials),
             ),
-            (CloseReason::Overlap, Some(Notice::SlotTaken)),
+            (CloseReason::TrafficLimit, Some(Notice::TrafficLimit)),
             (CloseReason::Other("new".into()), None),
         ] {
             assert_eq!(Notice::of_close(&reason), notice, "{reason:?}");
         }
-        assert!(Notice::NodeStoppedCounting.blames_the_node());
-        assert!(!Notice::SlotTaken.blames_the_node());
     }
 
     #[test]

@@ -21,7 +21,9 @@ export type ProblemKind =
 	| 'route'
 	| 'service'
 	| 'storage'
-	| 'other';
+	| 'other'
+	| 'shared_ended'
+	| 'bad_share';
 
 export type Problem = {
 	kind: ProblemKind;

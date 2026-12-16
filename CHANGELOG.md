@@ -6,6 +6,43 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+Sessions settle directly on chain, five minutes at a time (Singula Rust SDK
+0.5.0). Control Planes that settle directly take them; earlier ones do not.
+
+### Added
+
+- Share: a connection, every hop of it, as a QR code and a
+  `singula://share/…` link. Another device with Wanderer connects through it
+  with no subscription of its own, while the sharer stays connected; on a
+  phone the link opens Wanderer.
+- Connect by a link, from the home screen.
+- A proxy for the local network: SOCKS5 and HTTP at one of the device's
+  private addresses, behind a generated user name and password, with a QR
+  code of its address. The local network stays reachable while it is on; on
+  Windows a firewall rule admits the local subnet to its ports.
+- The notice when the network closed a connection for keeping over its
+  traffic limit.
+
+### Changed
+
+- A session whose acknowledgements stopped most likely met another of the
+  person's devices on its slot: Wanderer moves to another slot, and stops
+  only once every slot has been taken in turn.
+- The node is no longer blamed for a session it closed for want of
+  acknowledged receipts.
+
+### Fixed
+
+- A route of several hops now asks the DNS resolver chosen in the settings;
+  the hops after the first fell back to the default.
+
+### Removed
+
+- The notices for closes the network no longer makes: idle, pings not
+  growing, another session on the slot, the node not counting time.
+
 ## [0.7.0] - 2026-12-07
 
 Right keys are Ed25519 (Singula Rust SDK 0.4.0). Control Planes from

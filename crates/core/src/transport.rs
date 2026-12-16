@@ -153,6 +153,7 @@ impl Offer {
                             onward: Vec::new(),
                             early_exits: Vec::new(),
                             resolver: Resolver::default(),
+                            lan_proxy: None,
                         },
                     });
                 }

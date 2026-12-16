@@ -25,6 +25,7 @@ use wanderer_tunnel::ipc::SOCKET_PATH;
 use wanderer_tunnel::xray::Host;
 
 mod engine;
+mod firewall;
 mod guard;
 #[cfg(unix)]
 mod nft;

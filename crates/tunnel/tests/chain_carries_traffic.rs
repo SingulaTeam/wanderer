@@ -184,6 +184,7 @@ fn a_chain_carries_traffic_and_early_exits_leave_at_their_hop() {
             address: EARLY.parse().unwrap(),
         }],
         resolver: Resolver::default(),
+        lan_proxy: None,
     };
     let mut client = config(&plan, Host::Android);
     let entry = free_port();

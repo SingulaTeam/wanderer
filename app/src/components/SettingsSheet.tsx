@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { LOCALES, useI18n, type Locale } from '../i18n';
 import type { Settings } from '../lib/core';
 import { RESOLVERS, checkResolver } from '../lib/dns';
+import { LanProxyField } from './LanProxyField';
 import { Sheet } from './Sheet';
 import { Toggle } from './Toggle';
 
@@ -88,8 +89,15 @@ export function SettingsSheet({
 						<span className="text-[15px] font-medium">{t.localNetwork}</span>
 						<span className="text-[13px] leading-snug text-muted">{t.localNetworkHint}</span>
 					</span>
-					<Toggle checked={settings.allow_lan} onChange={(allow_lan) => onChange({ ...settings, allow_lan })} />
+					{/* The proxy's answers go back over the local network: it stays reachable while the proxy is on. */}
+					<Toggle
+						checked={settings.allow_lan || settings.lan_proxy.enabled}
+						disabled={settings.lan_proxy.enabled}
+						onChange={(allow_lan) => onChange({ ...settings, allow_lan })}
+					/>
 				</label>
+
+				<LanProxyField value={settings.lan_proxy} onChange={(lan_proxy) => onChange({ ...settings, lan_proxy })} />
 
 				<Field label={t.language}>
 					<Segmented

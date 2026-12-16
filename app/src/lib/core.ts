@@ -6,7 +6,7 @@ import type { Problem } from './problem';
 export type Transport = 'vision' | 'xhttp';
 
 /** What the network did that the app dealt with; see `wanderer_core::problem::Notice`. */
-export type NoticeKind = 'node_stopped_counting' | 'pings_lost' | 'shared_credentials' | 'slot_taken';
+export type NoticeKind = 'pings_lost' | 'shared_credentials' | 'slot_taken' | 'traffic_limit';
 
 /** A notice, and when it happened (unix seconds): shown once, until dismissed. */
 export type Noticed = { kind: NoticeKind; at: number };
@@ -32,6 +32,17 @@ export type Settings = {
 	dns: string | null;
 	/** Two plans and an entry and exit, or every hop and setting. */
 	mode: Mode;
+	/** The proxy for other devices on the local network. */
+	lan_proxy: LanProxy;
+};
+
+/** SOCKS5 on `port` and HTTP on the next, at one of this machine's private addresses. */
+export type LanProxy = {
+	enabled: boolean;
+	address: string | null;
+	port: number;
+	user: string;
+	password: string;
 };
 
 export type Mode = 'simple' | 'advanced';
@@ -54,6 +65,9 @@ export type Locations = {
 export type Gap = { hop: number; country: string | null; only_same_operator: boolean };
 
 export type Traffic = { up: number; down: number };
+
+/** The running connection for another device: its link, and the link as an SVG QR code. */
+export type SharedLink = { link: string; qr: string };
 
 export type Subscription = {
 	token: number;
@@ -110,6 +124,11 @@ export const core = {
 	saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
 	connect: () => invoke<void>('connect'),
 	disconnect: () => invoke<void>('disconnect'),
+	join: (link: string) => invoke<void>('join', { link }),
+	share: () => invoke<SharedLink | null>('share'),
+	lanAddresses: () => invoke<string[]>('lan_addresses'),
+	newPassword: () => invoke<string>('new_password'),
+	qrCode: (text: string) => invoke<string | null>('qr_code', { text }),
 	signedIn: (address: string) => invoke<void>('signed_in', { address }),
 	account: () => invoke<Account>('account'),
 	buy: (payment: Payment, slots: number) => invoke<number>('buy', { payment, slots }),

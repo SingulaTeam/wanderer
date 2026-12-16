@@ -36,6 +36,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="singula" />
                 <data android:host="oauth" />
+                <data android:host="share" />
                 
                 
                 
