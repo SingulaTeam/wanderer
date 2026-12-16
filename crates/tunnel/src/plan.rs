@@ -38,6 +38,57 @@ pub struct TunnelPlan {
     /// Where the machine's DNS queries are answered, through the tunnel.
     #[serde(default)]
     pub resolver: Resolver,
+    /// A proxy into the tunnel for other devices on the local network.
+    #[serde(default)]
+    pub lan_proxy: Option<LanProxy>,
+}
+
+/// A proxy into the tunnel for other devices on the local network: SOCKS5 at
+/// [`listen`](Self::listen) and HTTP on the port after it, both behind a
+/// user name and password, so that whoever else is on a café's network
+/// cannot use it.
+///
+/// It listens on one of the machine's private addresses only, never on all of
+/// them, and the local network must stay reachable for its answers to get
+/// back: the app keeps it so while the proxy is on.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanProxy {
+    /// The address and the SOCKS5 port; HTTP is on the next port.
+    pub listen: SocketAddrV4,
+    /// The user name both proxies ask for.
+    pub user: String,
+    /// The password both proxies ask for.
+    pub password: String,
+}
+
+impl LanProxy {
+    /// The HTTP proxy's port.
+    #[must_use]
+    pub fn http_port(&self) -> u16 {
+        self.listen.port().saturating_add(1)
+    }
+
+    fn validate(&self) -> Result<(), InvalidPlan> {
+        check("proxy address", self.listen.ip().is_private())?;
+        check("proxy port", (1024..u16::MAX).contains(&self.listen.port()))?;
+        check("proxy user", is_secret(&self.user))?;
+        check("proxy password", is_secret(&self.password))
+    }
+}
+
+/// A user name or password for the proxy: 8 to 64 letters and digits, so it
+/// can sit in a proxy URL as it is.
+fn is_secret(s: &str) -> bool {
+    (8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+impl std::fmt::Debug for LanProxy {
+    // The password lets anyone on the network use the tunnel.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanProxy")
+            .field("listen", &self.listen)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The DNS resolver Xray asks the machine's queries of. Every query goes
@@ -241,7 +292,8 @@ impl TunnelPlan {
                         && routable(SocketAddrV4::new(e.address, 1))
                 }),
         )?;
-        self.resolver.validate()
+        self.resolver.validate()?;
+        self.lan_proxy.as_ref().map_or(Ok(()), LanProxy::validate)
     }
 }
 
@@ -349,6 +401,7 @@ impl std::fmt::Debug for TunnelPlan {
                 &self.onward.iter().map(|h| h.node).collect::<Vec<_>>(),
             )
             .field("resolver", &self.resolver.server())
+            .field("lan_proxy", &self.lan_proxy)
             .finish_non_exhaustive()
     }
 }
@@ -371,6 +424,7 @@ pub(crate) mod tests {
             onward: Vec::new(),
             early_exits: Vec::new(),
             resolver: Resolver::default(),
+            lan_proxy: None,
         }
     }
 
@@ -559,5 +613,40 @@ pub(crate) mod tests {
         json.as_object_mut().unwrap().remove("resolver");
         let read: TunnelPlan = serde_json::from_value(json).unwrap();
         assert_eq!(read.resolver, Resolver::default());
+    }
+
+    #[test]
+    fn a_proxy_listens_on_the_local_network_behind_a_password() {
+        let proxy = |listen: &str, password: &str| {
+            let mut p = plan(Transport::Vision);
+            p.lan_proxy = Some(LanProxy {
+                listen: listen.parse().unwrap(),
+                user: "wanderer".into(),
+                password: password.into(),
+            });
+            field(&p)
+        };
+        assert_eq!(proxy("192.168.1.20:1080", "s3cretPassw0rd"), None);
+        assert_eq!(proxy("10.0.0.5:20000", "s3cretPassw0rd"), None);
+        for listen in ["0.0.0.0:1080", "203.0.113.7:1080", "127.0.0.1:1080"] {
+            assert_eq!(
+                proxy(listen, "s3cretPassw0rd"),
+                Some("proxy address"),
+                "{listen}"
+            );
+        }
+        assert_eq!(
+            proxy("192.168.1.20:80", "s3cretPassw0rd"),
+            Some("proxy port")
+        );
+        assert_eq!(
+            proxy("192.168.1.20:65535", "s3cretPassw0rd"),
+            Some("proxy port")
+        );
+        assert_eq!(proxy("192.168.1.20:1080", "short"), Some("proxy password"));
+        assert_eq!(
+            proxy("192.168.1.20:1080", "has:colon:inside"),
+            Some("proxy password")
+        );
     }
 }

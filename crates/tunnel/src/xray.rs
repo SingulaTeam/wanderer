@@ -18,7 +18,7 @@
 use serde_json::{Value, json};
 
 use crate::TUN_NAME;
-use crate::plan::{Reality, Transport, TunnelPlan};
+use crate::plan::{LanProxy, Reality, Transport, TunnelPlan};
 
 /// The system Xray runs on, and how it is set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,9 @@ pub fn config(plan: &TunnelPlan, host: Host) -> Value {
     if let Some(rules) = config["routing"]["rules"].as_array_mut() {
         rules.extend(early_exits(plan));
     }
+    if let (Some(proxy), Some(inbounds)) = (&plan.lan_proxy, config["inbounds"].as_array_mut()) {
+        inbounds.extend(lan_proxy(proxy));
+    }
     if host == Host::Android {
         // Xray runs inside the app there, and the app reads its counters
         // directly; nothing listens for them.
@@ -133,6 +136,35 @@ fn tun(host: Host) -> Value {
         // to pick a free one, which Android does not let an app do.
         Host::Android => json!({ "name": TUN_NAME, "mtu": MTU }),
     }
+}
+
+/// SOCKS5 and HTTP for other devices on the local network, into the chain
+/// like the machine's own traffic: the default outbound is its last hop.
+/// SOCKS5 carries TCP only, so no UDP port is opened beside it.
+fn lan_proxy(proxy: &LanProxy) -> [Value; 2] {
+    let listen = proxy.listen.ip().to_string();
+    [
+        json!({
+            "tag": "lan-socks",
+            "listen": listen,
+            "port": proxy.listen.port(),
+            "protocol": "socks",
+            "settings": {
+                "auth": "password",
+                "accounts": [{ "user": proxy.user, "pass": proxy.password }],
+                "udp": false,
+            },
+        }),
+        json!({
+            "tag": "lan-http",
+            "listen": listen,
+            "port": proxy.http_port(),
+            "protocol": "http",
+            "settings": {
+                "accounts": [{ "user": proxy.user, "pass": proxy.password }],
+            },
+        }),
+    ]
 }
 
 /// Answers the DNS sent into the TUN: A and AAAA by Xray's own resolver
@@ -391,5 +423,39 @@ mod tests {
         assert!(config(&plan(Transport::Vision), HOST)["stats"].is_null());
         let android = config(&plan(Transport::Vision), Host::Android);
         assert_eq!(android["policy"]["system"]["statsInboundUplink"], true);
+    }
+
+    #[test]
+    fn a_lan_proxy_listens_on_its_address_behind_the_password() {
+        let mut p = plan(Transport::Vision);
+        assert_eq!(config(&p, HOST)["inbounds"].as_array().unwrap().len(), 1);
+        p.lan_proxy = Some(LanProxy {
+            listen: "192.168.1.20:1080".parse().unwrap(),
+            user: "wanderer".into(),
+            password: "s3cretPassw0rd".into(),
+        });
+        let c = config(&p, HOST);
+        let inbounds = c["inbounds"].as_array().unwrap();
+        let (socks, http) = (&inbounds[1], &inbounds[2]);
+        assert_eq!(
+            (socks["listen"].clone(), socks["port"].clone()),
+            (json!("192.168.1.20"), json!(1080))
+        );
+        assert_eq!(
+            (http["listen"].clone(), http["port"].clone()),
+            (json!("192.168.1.20"), json!(1081))
+        );
+        assert_eq!(socks["settings"]["auth"], "password");
+        assert_eq!(socks["settings"]["udp"], false);
+        for inbound in [socks, http] {
+            assert_eq!(
+                inbound["settings"]["accounts"],
+                json!([{ "user": "wanderer", "pass": "s3cretPassw0rd" }])
+            );
+        }
+        assert_eq!(
+            c["outbounds"][0]["tag"], "proxy",
+            "their traffic takes the chain"
+        );
     }
 }

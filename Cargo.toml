@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/tunnel", "crates/daemon", "crates/core", "app/src-tauri"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.87"
 publish = false
@@ -51,3 +51,5 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+[patch."https://github.com/SingulaTeam/rust-sdk"]
+singula = { path = "../sdk/singula-rs" }

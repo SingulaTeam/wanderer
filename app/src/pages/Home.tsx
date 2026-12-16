@@ -6,6 +6,9 @@ import { OrbitButton, type Orbit } from '../components/OrbitButton';
 import { Bolt, RouteSheet } from '../components/RouteSheet';
 import { SettingsSheet } from '../components/SettingsSheet';
 import { DiagnosticsSheet } from '../components/DiagnosticsSheet';
+import { JoinSheet } from '../components/JoinSheet';
+import { ShareSheet } from '../components/ShareSheet';
+import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { SubscriptionCard } from '../components/SubscriptionCard';
 import { SubscriptionsSheet } from '../components/SubscriptionsSheet';
 import { PlanSheet } from '../components/PlanSheet';
@@ -34,7 +37,9 @@ export default function Home({ address }: { address: string }) {
 	const [traffic, setTraffic] = useState<Traffic>({ up: 0, down: 0 });
 	const [settings, setSettings] = useState<Settings | null>(null);
 	const [locations, setLocations] = useState<Locations | null>(null);
-	const [sheet, setSheet] = useState<'route' | 'settings' | 'subscriptions' | 'diagnostics' | 'plan' | null>(null);
+	const [sheet, setSheet] = useState<'route' | 'settings' | 'subscriptions' | 'diagnostics' | 'plan' | 'share' | 'join' | null>(null);
+	// A shared link that opened the app, to confirm before connecting.
+	const [joinLink, setJoinLink] = useState('');
 	const [since, setSince] = useState<number | null>(null);
 	const [now, setNow] = useState(Date.now());
 	// The notice the person has hidden, by when it happened.
@@ -51,6 +56,20 @@ export default function Home({ address }: { address: string }) {
 		const stops = [onReadiness(setReadiness), onState(setState), onTraffic(setTraffic)];
 		return () => {
 			stops.forEach((s) => s.then((f) => f()));
+		};
+	}, []);
+
+	// A `singula://share/…` link opened the app (a phone): offer to connect.
+	useEffect(() => {
+		const stop = onOpenUrl((urls) => {
+			const link = urls.find((u) => u.startsWith('singula://share/'));
+			if (link) {
+				setJoinLink(link);
+				setSheet('join');
+			}
+		}).catch(() => undefined); // Only registered on a phone.
+		return () => {
+			stop.then((f) => f?.());
 		};
 	}, []);
 
@@ -79,6 +98,8 @@ export default function Home({ address }: { address: string }) {
 	};
 
 	const s = state.state;
+	// Connected through someone else's sessions, by a link.
+	const joined = s === 'connected' && state.nodes.length === 0;
 	const live = s === 'connecting' || s === 'connected' || s === 'holding';
 	const orbit: Orbit = s === 'connected' ? 'on' : s === 'holding' ? 'holding' : s === 'connecting' ? 'connecting' : 'idle';
 	const press = () => (live ? core.disconnect() : core.connect()).catch(console.error);
@@ -117,6 +138,7 @@ export default function Home({ address }: { address: string }) {
 	if (readiness.ready === 'starting') [title, detail] = [t.starting, ''];
 	else if (readiness.ready === 'no') [title, detail] = [t.notReady, readiness.reason];
 	else if (s === 'connecting') [title, detail] = [t.connecting, t.connectingDetail];
+	else if (joined) [title, detail] = [t.protected, t.sharedConnectionDetail];
 	else if (s === 'connected')
 		[title, detail] = [
 			t.protected,
@@ -193,6 +215,30 @@ export default function Home({ address }: { address: string }) {
 						<Stat label={t.up} value={bytes(traffic.up)} />
 					</div>
 				)}
+				{s === 'connected' && !joined && (
+					<button
+						type="button"
+						onClick={() => setSheet('share')}
+						className="-mt-4 inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-sm text-brand hover:text-brand-hover"
+					>
+						<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+							<path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v12M7 8l5-5 5 5" />
+						</svg>
+						{t.share}
+					</button>
+				)}
+				{!live && readiness.ready === 'yes' && (
+					<button
+						type="button"
+						onClick={() => {
+							setJoinLink('');
+							setSheet('join');
+						}}
+						className="-mt-4 min-h-11 px-4 text-sm text-muted hover:text-fg"
+					>
+						{t.joinByLink}
+					</button>
+				)}
 				{readiness.ready === 'no' && (
 					<button type="button" onClick={() => core.retry().catch(console.error)} className="min-h-11 text-sm text-brand hover:text-brand-hover">
 						{t.tryAgain}
@@ -212,6 +258,11 @@ export default function Home({ address }: { address: string }) {
 						</button>
 						<p className="text-center text-xs leading-snug text-muted">{t.liftWarning}</p>
 					</>
+				) : joined ? (
+					<div className="flex min-h-[68px] w-full flex-col justify-center gap-0.5 rounded-[20px] border border-line bg-card px-4 py-3">
+						<span className="truncate text-[15px] font-medium">{t.sharedConnection}</span>
+						<span className="truncate text-[13px] text-muted">{t.sharedConnectionDetail}</span>
+					</div>
 				) : readiness.ready === 'yes' && sub.account && !sub.active ? (
 					<SubscriptionCard
 						sub={sub}
@@ -283,6 +334,8 @@ export default function Home({ address }: { address: string }) {
 				/>
 			)}
 			{sheet === 'diagnostics' && <DiagnosticsSheet onClose={() => setSheet(null)} />}
+			{sheet === 'share' && <ShareSheet onClose={() => setSheet(null)} />}
+			{sheet === 'join' && <JoinSheet initial={joinLink} onJoined={() => setSheet(null)} onClose={() => setSheet(null)} />}
 			<SigningFlow />
 		</div>
 	);

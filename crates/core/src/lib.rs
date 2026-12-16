@@ -12,6 +12,7 @@
 //! - [`reach`]: the chain and the Control Planes, at addresses resolved
 //!   before the guard blocks DNS.
 //! - [`route`]: which nodes a chain runs through.
+//! - [`share`]: a running connection as a link for another device.
 //! - [`transport`]: Vision or xHTTP, on which cover, in which order.
 //! - [`supervisor`]: the connection's state machine.
 //! - [`problem`]: what went wrong, in terms the person can act on.
@@ -22,5 +23,6 @@ pub mod front;
 pub mod problem;
 pub mod reach;
 pub mod route;
+pub mod share;
 pub mod supervisor;
 pub mod transport;

@@ -218,16 +218,44 @@ export const en = {
 		service: (_: string | null) => 'The Wanderer service is not running. Restart it: sudo systemctl restart wandererd',
 		storage: (_: string | null) => 'The app cannot save its data. Check the free disk space.',
 		other: (_: string | null) => 'Something went wrong. The details and the diagnostics log say what.',
+		shared_ended: (_: string | null) =>
+			'The shared connection ended: whoever shared it disconnected, or the network closed it. Ask them for a new link.',
+		bad_share: (_: string | null) => 'This is not a link to a shared connection, or it is from another version of Wanderer.',
 	},
 	// What the network did that the app has already dealt with, shown once
 	// connected again.
 	notice: {
-		node_stopped_counting: 'The node stopped counting your time, so Wanderer moved to another one.',
 		pings_lost: 'The connection stopped reaching the network, so Wanderer opened a new one.',
-		shared_credentials: "This connection's details were used from several places, so Wanderer opened a new one with fresh details.",
+		shared_credentials: "This connection's details were used from more places than the network allows, so Wanderer opened a new one with fresh details.",
 		slot_taken: 'Another of your devices was using this connection of your subscription, so Wanderer moved to a free one.',
+		traffic_limit: 'The connection carried more than the network allows for too long, so the node closed it. Wanderer opened a new one, which has the same limit.',
 	},
 	dismiss: 'Dismiss',
+
+	// Sharing a connection.
+	share: 'Share',
+	shareTitle: 'Share this connection',
+	shareHint:
+		'Someone with Wanderer can scan the code or open the link to use this connection, every hop of it. It works while you stay connected, and needs a new link after Wanderer reconnects. The network allows a few devices on one connection and closes one that carries too much for too long.',
+	copyLink: 'Copy the link',
+	lanProxy: 'Proxy for the local network',
+	lanProxyHint:
+		'Lets devices on your network — a TV, a console, a laptop — use this connection through a proxy. They need the address, the user name and the password. The local network stays reachable while it is on.',
+	lanProxyAddress: 'This device on the network',
+	lanProxyNoAddress: 'This device has no address on a local network.',
+	lanProxyPort: 'SOCKS5 port (HTTP on the next)',
+	lanProxyUser: 'User name',
+	lanProxyPassword: 'Password',
+	lanProxyNewPassword: 'New password',
+	lanProxyReconnect: 'Takes effect the next time you connect.',
+	copy: 'Copy',
+	joinByLink: 'Connect by a link',
+	joinTitle: 'Connect by a link',
+	joinHint: 'Paste the link someone shared. You use their connection while they stay connected; it needs no subscription of yours.',
+	joinPlaceholder: 'singula://share/…',
+	joinButton: 'Connect',
+	sharedConnection: 'Shared connection',
+	sharedConnectionDetail: "Someone else's connection, kept up by their Wanderer",
 	purpose: {
 		identity: 'Create your anonymous identity',
 		sign_in: 'Sign in to the network',

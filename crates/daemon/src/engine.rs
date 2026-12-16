@@ -23,6 +23,8 @@ pub(crate) struct Engine {
     /// run gets a new interface, whose counters start at zero.
     earlier: Traffic,
     xray_exit: Option<String>,
+    /// Whether the firewall admits the local network to a proxy (Windows).
+    firewall_open: bool,
     /// The connection that last asked for a tunnel or a hold: the app. When
     /// it goes away, so in time does the tunnel (see `server`).
     controller: Option<u64>,
@@ -37,6 +39,7 @@ impl Engine {
             xray: None,
             earlier: Traffic::default(),
             xray_exit: None,
+            firewall_open: false,
             controller: None,
         }
     }
@@ -89,6 +92,13 @@ impl Engine {
         match Xray::start(&self.xray_binary, &config).await {
             Ok(x) => {
                 self.xray = Some(x);
+                if let Some(proxy) = &plan.lan_proxy {
+                    // The tunnel works without it; only the proxy does not.
+                    match crate::firewall::open(&self.xray_binary, proxy).await {
+                        Ok(()) => self.firewall_open = true,
+                        Err(e) => tracing::warn!("the firewall does not admit the proxy: {e}"),
+                    }
+                }
                 if guard::ADMITS_TUN_BY_INTERFACE {
                     if let Err(e) = guard::install(policy, Some(plan.node), true).await {
                         // The guard without the TUN holds everything back.
@@ -144,6 +154,9 @@ impl Engine {
     }
 
     async fn stop_xray(&mut self) {
+        if std::mem::take(&mut self.firewall_open) {
+            crate::firewall::close().await;
+        }
         if let Some(x) = self.xray.take() {
             let last = xray::traffic();
             self.earlier.up += last.up;
