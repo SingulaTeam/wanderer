@@ -5559,6 +5559,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "singula"
 version = "0.5.0"
+source = "git+https://github.com/SingulaTeam/rust-sdk?tag=v0.5.0#c1cb46227fc1cb61079ea54dd1a5f0f9ca1ef69c"
 dependencies = [
  "aes-gcm",
  "alloy-primitives",
