@@ -2,7 +2,7 @@
 // says where the connection is; pressing it connects, or disconnects.
 import { useI18n } from '../i18n';
 
-export type Orbit = 'idle' | 'connecting' | 'on' | 'holding';
+export type Orbit = 'idle' | 'connecting' | 'on' | 'holding' | 'stopping';
 
 export function OrbitButton({
 	orbit,
@@ -16,7 +16,8 @@ export function OrbitButton({
 	const { t } = useI18n();
 	const on = orbit === 'on';
 	const holding = orbit === 'holding';
-	const moving = orbit === 'connecting' || holding;
+	const stopping = orbit === 'stopping';
+	const moving = orbit === 'connecting' || holding || stopping;
 
 	const outer = on
 		? 'border border-brand/35'
@@ -37,33 +38,38 @@ export function OrbitButton({
 			? 'border border-hold/45 bg-card text-hold-soft'
 			: 'border border-white/[0.12] bg-card text-fg shadow-[0_24px_60px_-20px_rgba(0,0,0,0.8)] hover:border-white/25';
 
-	const label = on ? t.on : holding ? t.holding : orbit === 'connecting' ? '' : t.connect;
-	const name = on || holding || orbit === 'connecting' ? t.disconnectAndLift : t.connect;
+	const label = on ? t.on : holding ? t.holding : orbit === 'connecting' || stopping ? '' : t.connect;
+	const name = stopping ? t.disconnecting : on || holding || orbit === 'connecting' ? t.disconnectAndLift : t.connect;
 
 	return (
-		<div className="relative flex h-[248px] w-[248px] items-center justify-center">
-			{on && (
-				<div aria-hidden="true" className="absolute inset-[-30px] rounded-full bg-brand/20 blur-[60px]" />
-			)}
-			<div aria-hidden="true" className={`absolute inset-0 rounded-full ${outer}`} />
-			<div aria-hidden="true" className={`absolute inset-6 rounded-full ${inner}`} />
-			{/* The satellite: slow when on, quick while connecting or holding. */}
-			<div
-				aria-hidden="true"
-				className={`absolute inset-0 ${moving ? 'animate-orbit-fast' : on ? 'animate-orbit' : ''}`}
-			>
-				<span className={`absolute left-1/2 top-[-4px] -translate-x-1/2 rounded-full ${satellite}`} />
+		// Never squeezed by the layout, which would flatten the orbits and
+		// throw the satellite off them; on a short screen the whole of it is
+		// scaled down instead, staying round.
+		<div className="relative h-[248px] w-[248px] shrink-0 [@media(max-height:700px)]:h-[200px] [@media(max-height:700px)]:w-[200px]">
+			<div className="absolute left-1/2 top-1/2 flex h-[248px] w-[248px] -translate-x-1/2 -translate-y-1/2 items-center justify-center [@media(max-height:700px)]:scale-[0.806]">
+				{on && (
+					<div aria-hidden="true" className="absolute inset-[-30px] rounded-full bg-brand/20 blur-[60px]" />
+				)}
+				<div aria-hidden="true" className={`absolute inset-0 rounded-full ${outer}`} />
+				<div aria-hidden="true" className={`absolute inset-6 rounded-full ${inner}`} />
+				{/* The satellite: slow when on, quick while connecting or holding. */}
+				<div
+					aria-hidden="true"
+					className={`absolute inset-0 ${moving ? 'animate-orbit-fast' : on ? 'animate-orbit' : ''}`}
+				>
+					<span className={`absolute left-1/2 top-[-4px] -translate-x-1/2 rounded-full ${satellite}`} />
+				</div>
+				<button
+					type="button"
+					aria-label={name}
+					disabled={disabled}
+					onClick={onPress}
+					className={`relative flex h-[156px] w-[156px] flex-col items-center justify-center gap-3 rounded-full transition-colors disabled:opacity-40 ${button}`}
+				>
+					<Icon orbit={orbit} />
+					{label && <span className="font-display text-xs font-bold tracking-[0.22em]">{label.toUpperCase()}</span>}
+				</button>
 			</div>
-			<button
-				type="button"
-				aria-label={name}
-				disabled={disabled}
-				onClick={onPress}
-				className={`relative flex h-[156px] w-[156px] flex-col items-center justify-center gap-3 rounded-full transition-colors disabled:opacity-40 ${button}`}
-			>
-				<Icon orbit={orbit} />
-				{label && <span className="font-display text-xs font-bold tracking-[0.22em]">{label.toUpperCase()}</span>}
-			</button>
 		</div>
 	);
 }
@@ -95,6 +101,7 @@ function Icon({ orbit }: { orbit: Orbit }) {
 				</svg>
 			);
 		case 'connecting':
+		case 'stopping':
 			return (
 				<svg {...common} strokeWidth="1.6" className="animate-breathe">
 					<path d="M12 3v8" />

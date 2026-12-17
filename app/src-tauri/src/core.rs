@@ -450,7 +450,10 @@ impl Core {
                 let _ = state
                     .wait_for(|s| !matches!(s, State::Connected { .. }))
                     .await;
-                was_on = !matches!(*state.borrow(), State::Disconnected | State::Failed { .. });
+                was_on = !matches!(
+                    *state.borrow(),
+                    State::Disconnected | State::Disconnecting | State::Failed { .. }
+                );
             }
 
             match self.prepare().await {
@@ -513,7 +516,7 @@ impl Core {
 
         let store = FileStore::new(self.data.join("singula")).map_err(|e| e.to_string())?;
         let relay = self.start_relay(&reached).await;
-        let mut client = Singula::new(chain, store);
+        let client = Singula::new(chain, store);
         // Every Control Plane at once: each choice waits on a timeout.
         let mut ways = tokio::task::JoinSet::new();
         for cp in &control_planes {
@@ -530,11 +533,23 @@ impl Core {
             });
             ways.spawn(choose_way(direct, fronted));
         }
+        // Ready once one Control Plane is: one is all a connection needs to
+        // begin, and a silent one would hold the app for its whole timeout.
+        // The rest are added as they answer; the client's clones share them.
         while let Some(chosen) = ways.join_next().await {
             if let Ok(chosen) = chosen {
-                client = client.with_control_plane(chosen);
+                let _ = client.clone().with_control_plane(chosen);
+                break;
             }
         }
+        let rest = client.clone();
+        tokio::spawn(async move {
+            while let Some(chosen) = ways.join_next().await {
+                if let Ok(chosen) = chosen {
+                    let _ = rest.clone().with_control_plane(chosen);
+                }
+            }
+        });
         *self.relay.lock().await = relay;
 
         let reach = Reach {
@@ -978,6 +993,9 @@ const WAY_TIMEOUT: Duration = Duration::from_secs(12);
 /// — where the endpoint is blocked, it is the only way, and it hides that
 /// the app talks to Singula — else directly, else the front all the same,
 /// for when the network comes back.
+///
+/// The front's answer settles it, so the endpoint is not waited for once the
+/// front has answered.
 async fn choose_way(
     direct: ControlPlaneClient,
     fronted: Option<ControlPlaneClient>,
@@ -994,9 +1012,17 @@ async fn choose_way(
             )
         }
     };
-    let (via_front, via_endpoint) = tokio::join!(answers(&fronted), answers(&direct));
-    tracing::info!(star = %direct.star(), via_front, via_endpoint, "Control Plane reached");
-    if via_front || !via_endpoint {
+    let via_front = answers(&fronted);
+    let via_endpoint = answers(&direct);
+    tokio::pin!(via_front, via_endpoint);
+    let (via_front, via_endpoint) = tokio::select! {
+        front = &mut via_front => {
+            if front { (true, None) } else { (false, Some(via_endpoint.await)) }
+        }
+        endpoint = &mut via_endpoint => (via_front.await, Some(endpoint)),
+    };
+    tracing::info!(star = %direct.star(), via_front, ?via_endpoint, "Control Plane reached");
+    if via_front || via_endpoint != Some(true) {
         fronted
     } else {
         direct

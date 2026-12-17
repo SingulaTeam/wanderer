@@ -100,8 +100,10 @@ export default function Home({ address }: { address: string }) {
 	const s = state.state;
 	// Connected through someone else's sessions, by a link.
 	const joined = s === 'connected' && state.nodes.length === 0;
-	const live = s === 'connecting' || s === 'connected' || s === 'holding';
-	const orbit: Orbit = s === 'connected' ? 'on' : s === 'holding' ? 'holding' : s === 'connecting' ? 'connecting' : 'idle';
+	const live = s === 'connecting' || s === 'connected' || s === 'holding' || s === 'disconnecting';
+	const stopping = s === 'disconnecting';
+	const orbit: Orbit =
+		s === 'connected' ? 'on' : s === 'holding' ? 'holding' : s === 'connecting' ? 'connecting' : stopping ? 'stopping' : 'idle';
 	const press = () => (live ? core.disconnect() : core.connect()).catch(console.error);
 
 	// A plan bought in simple mode is the route it was bought for.
@@ -153,6 +155,7 @@ export default function Home({ address }: { address: string }) {
 				? explain(state.problem)
 				: t.reconnectingDetail,
 		];
+	else if (stopping) [title, detail] = [t.disconnecting, t.disconnectingDetail];
 	else if (s === 'failed') [title, detail] = [t.stopped, explain(state.problem)];
 	else if (readiness.ready === 'yes' && sub.account && !sub.active) detail = t.needSubscription;
 
@@ -182,7 +185,7 @@ export default function Home({ address }: { address: string }) {
 				<WindowControls />
 			</header>
 
-			<div className="relative flex min-h-[44px] justify-center px-5 pt-3.5">
+			<div className="relative flex min-h-[44px] items-center justify-center gap-1 px-5 pt-3.5">
 				<Chip
 					s={s}
 					since={since}
@@ -191,9 +194,21 @@ export default function Home({ address }: { address: string }) {
 					hasSubscription={!!sub.active}
 					onSubscriptions={() => setSheet('subscriptions')}
 				/>
+				{/* Here rather than under the stats: the connected screen must fit
+				    a small window and a phone without squeezing the orbits. */}
+				{s === 'connected' && !joined && (
+					<button type="button" onClick={() => setSheet('share')} className="group flex min-h-11 items-center px-1">
+						<span className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-line bg-card px-3 text-xs text-brand group-hover:border-brand/35">
+							<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+								<path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v12M7 8l5-5 5 5" />
+							</svg>
+							{t.share}
+						</span>
+					</button>
+				)}
 			</div>
 
-			<main className="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-8 px-5">
+			<main className="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-6 px-5 [@media(max-height:700px)]:gap-4">
 				<div className="flex flex-col gap-2 text-center">
 					<h1 className="text-[26px] font-semibold tracking-tight">{title}</h1>
 					{detail && <p className="mx-auto max-w-[300px] break-words text-sm leading-snug text-muted">{detail}</p>}
@@ -205,7 +220,7 @@ export default function Home({ address }: { address: string }) {
 
 				<OrbitButton
 					orbit={orbit}
-					disabled={!live && (readiness.ready !== 'yes' || !sub.active)}
+					disabled={stopping || (!live && (readiness.ready !== 'yes' || !sub.active))}
 					onPress={press}
 				/>
 
@@ -214,18 +229,6 @@ export default function Home({ address }: { address: string }) {
 						<Stat label={t.down} value={bytes(traffic.down)} />
 						<Stat label={t.up} value={bytes(traffic.up)} />
 					</div>
-				)}
-				{s === 'connected' && !joined && (
-					<button
-						type="button"
-						onClick={() => setSheet('share')}
-						className="-mt-4 inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-sm text-brand hover:text-brand-hover"
-					>
-						<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-							<path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v12M7 8l5-5 5 5" />
-						</svg>
-						{t.share}
-					</button>
 				)}
 				{!live && readiness.ready === 'yes' && (
 					<button
@@ -247,14 +250,19 @@ export default function Home({ address }: { address: string }) {
 			</main>
 
 			<footer className="relative flex flex-col gap-3 px-5 pb-7">
-				{s === 'holding' ? (
+				{s === 'holding' || stopping ? (
 					<>
 						<button
 							type="button"
 							onClick={press}
-							className="min-h-[52px] w-full rounded-full border border-white/[0.12] text-[15px] font-medium hover:bg-white/[0.04]"
+							disabled={stopping}
+							aria-busy={stopping}
+							className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 rounded-full border border-white/[0.12] text-[15px] font-medium hover:bg-white/[0.04] disabled:cursor-default disabled:text-muted disabled:hover:bg-transparent"
 						>
-							{t.disconnectAndLift}
+							{stopping && (
+								<span aria-hidden="true" className="h-4 w-4 animate-spin rounded-full border-2 border-white/20 border-t-white/70" />
+							)}
+							{stopping ? t.disconnecting : t.disconnectAndLift}
 						</button>
 						<p className="text-center text-xs leading-snug text-muted">{t.liftWarning}</p>
 					</>
@@ -281,7 +289,7 @@ export default function Home({ address }: { address: string }) {
 						}}
 					/>
 				)}
-				{s !== 'holding' && (
+				{s !== 'holding' && !stopping && (
 					<div className="flex flex-wrap justify-center gap-2">
 						<Pill>
 							{t.transport} ·{' '}
@@ -367,7 +375,7 @@ function Chip({
 	onSubscriptions: () => void;
 }) {
 	const { t } = useI18n();
-	if (s === 'holding')
+	if (s === 'holding' || s === 'disconnecting')
 		return (
 			<span className="inline-flex h-[30px] items-center gap-2 rounded-full border border-hold/35 bg-hold/[0.08] px-3 text-xs text-hold-soft">
 				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

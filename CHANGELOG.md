@@ -6,6 +6,28 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-17
+
+### Changed
+
+- Wanderer is ready as soon as one Control Plane answers; the rest are added
+  as they answer, so a Control Plane that is down no longer holds the start
+  for its whole timeout. A Control Plane that answers through its front is
+  taken at once, without waiting for its direct endpoint.
+- Choosing a route waits for the Control Planes that answer, not for the
+  silent ones: the others have a moment after the first one lists its nodes.
+
+### Fixed
+
+- "Disconnect" shows at once: the button turns into "Disconnecting…" while
+  the attempt under way ends. An attempt still choosing its route stops at
+  once; one already asking for a session finishes first, and the session is
+  closed.
+- The connected screen fits its window again. Since 0.8.0 the Share button
+  made it too tall, and the layout squeezed the orbits out of round, threw
+  the satellite off them and made the screen flicker as the counters
+  ticked. Share now sits beside the session time, and on a short screen the
+  orbits are scaled down whole.
 ## [0.8.1] - 2026-12-16
 
 The first published build of 0.8.0's changes: 0.8.0 was tagged, but its
@@ -172,7 +194,8 @@ settle the shared journal on chain. Wanderer 0.5 no longer connects to them.
 
 0.1.0 to 0.4.3 were released before the repository was public.
 
-[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/SingulaTeam/wanderer/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/SingulaTeam/wanderer/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/SingulaTeam/wanderer/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/SingulaTeam/wanderer/compare/v0.6.0...v0.7.0

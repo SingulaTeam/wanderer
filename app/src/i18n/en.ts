@@ -22,6 +22,8 @@ export const en = {
 	protected: 'Protected',
 	reconnecting: 'Reconnecting',
 	reconnectingDetail: 'Nothing leaves this device until the tunnel is back. No need to do anything.',
+	disconnecting: 'Disconnecting…',
+	disconnectingDetail: 'Finishing the request under way. Until it ends, the kill switch holds traffic.',
 	stopped: 'Stopped',
 	whatHappened: 'What happened',
 	killSwitchHolding: 'Kill switch is holding',

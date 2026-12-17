@@ -17,6 +17,7 @@ export type State =
 	| { state: 'connecting' }
 	| { state: 'connected'; nodes: number[]; transport: Transport; cover: string; notice?: Noticed }
 	| { state: 'holding'; problem: Problem }
+	| { state: 'disconnecting' }
 	| { state: 'failed'; problem: Problem };
 
 export type Settings = {

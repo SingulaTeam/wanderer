@@ -6902,7 +6902,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-app"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "if-addrs",
  "qrcode",
@@ -6925,7 +6925,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.22.1",
  "rand 0.9.5",
@@ -6940,7 +6940,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-daemon"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "rand 0.9.5",
  "rustix",
@@ -6957,7 +6957,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-tunnel"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "serde_json",
