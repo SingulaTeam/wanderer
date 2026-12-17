@@ -251,6 +251,12 @@ export const ru: Strings = {
 	joinHint: 'Вставьте ссылку, которой с вами поделились. Вы пользуетесь чужим подключением, пока его владелец подключён; своя подписка не нужна.',
 	joinPlaceholder: 'singula://share/…',
 	joinButton: 'Подключиться',
+	scanQr: 'Сканировать QR-код',
+	scanHint: 'Наведите камеру на QR-код',
+	paste: 'Вставить',
+	cancel: 'Отмена',
+	cameraDenied: 'Нет доступа к камере. Разрешите его в настройках или вставьте ссылку.',
+	openSettings: 'Открыть настройки',
 	sharedConnection: 'Чужое подключение',
 	sharedConnectionDetail: 'Его держит Wanderer того, кто поделился',
 	purpose: {

@@ -41,6 +41,8 @@ tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-deep-link = "2"
+tauri-plugin-barcode-scanner = "2"
+tauri-plugin-clipboard-manager = "2"
 
 [lints]
 workspace = true

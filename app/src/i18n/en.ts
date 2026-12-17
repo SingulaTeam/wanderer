@@ -256,6 +256,12 @@ export const en = {
 	joinHint: 'Paste the link someone shared. You use their connection while they stay connected; it needs no subscription of yours.',
 	joinPlaceholder: 'singula://share/…',
 	joinButton: 'Connect',
+	scanQr: 'Scan QR code',
+	scanHint: 'Point the camera at the QR code',
+	paste: 'Paste',
+	cancel: 'Cancel',
+	cameraDenied: 'Wanderer may not use the camera. Allow it in the settings, or paste the link.',
+	openSettings: 'Open settings',
 	sharedConnection: 'Shared connection',
 	sharedConnectionDetail: "Someone else's connection, kept up by their Wanderer",
 	purpose: {

@@ -1,7 +1,7 @@
 {
 	"name": "wanderer",
 	"private": true,
-	"version": "0.8.2",
+	"version": "0.8.3",
 	"license": "MPL-2.0",
 	"type": "module",
 	"scripts": {
@@ -13,6 +13,8 @@
 		"@fontsource/inter": "^5.3.0",
 		"@fontsource/orbitron": "^5.3.0",
 		"@tauri-apps/api": "~2.11.1",
+		"@tauri-apps/plugin-barcode-scanner": "~2.4.6",
+		"@tauri-apps/plugin-clipboard-manager": "~2.3.3",
 		"@tauri-apps/plugin-deep-link": "~2.4.9",
 		"@tauri-apps/plugin-shell": "~2.3.6",
 		"flag-icons": "7.5.0",

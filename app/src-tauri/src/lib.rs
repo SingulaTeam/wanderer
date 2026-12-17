@@ -70,7 +70,12 @@ pub fn run() {
     let builder = builder
         .plugin(android::init())
         // Google and Apple sign-in come back as a `singula://oauth` link.
-        .plugin(tauri_plugin_deep_link::init());
+        .plugin(tauri_plugin_deep_link::init())
+        // A shared connection's QR code, read in the app: a camera app
+        // only copies a `singula://` link.
+        .plugin(tauri_plugin_barcode_scanner::init())
+        // Pasting a shared link with one tap, where a long press is fiddly.
+        .plugin(tauri_plugin_clipboard_manager::init());
     builder
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![

@@ -1,0 +1,15 @@
+{
+	"$schema": "../gen/schemas/android-schema.json",
+	"identifier": "android",
+	"description": "The main window on Android: the camera, to read a shared connection's QR code, and the clipboard, to paste its link.",
+	"platforms": ["android"],
+	"windows": ["main"],
+	"permissions": [
+		"barcode-scanner:allow-scan",
+		"barcode-scanner:allow-cancel",
+		"barcode-scanner:allow-check-permissions",
+		"barcode-scanner:allow-request-permissions",
+		"barcode-scanner:allow-open-app-settings",
+		"clipboard-manager:allow-read-text"
+	]
+}
