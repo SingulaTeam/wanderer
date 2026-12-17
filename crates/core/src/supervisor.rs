@@ -13,6 +13,10 @@
 //!          a lasting refusal ───┴──▶ Failed       (the guard is removed)
 //! ```
 //!
+//! "Disconnect" shows as `Disconnecting` at once, from any of the live
+//! states, and the guard comes down once the supervisor gets to it: at
+//! once, unless a session is being asked for, which is not dropped midway.
+//!
 //! The wallet signs before the guard goes up, never under it: a wallet may
 //! need the network to sign.
 //!
@@ -162,6 +166,9 @@ pub enum State {
         /// What went wrong.
         problem: Problem,
     },
+    /// Asked to disconnect: the guard holds until what is under way ends —
+    /// a session being asked for is not dropped midway.
+    Disconnecting,
     /// Stopped trying for a reason retrying will not fix; the guard is
     /// removed, so the machine is not left offline.
     Failed {
@@ -191,6 +198,8 @@ enum Command {
 #[derive(Clone)]
 pub struct Handle {
     commands: mpsc::Sender<Command>,
+    /// The supervisor's, for `Disconnecting` the moment it is asked for.
+    states: watch::Sender<State>,
     state: watch::Receiver<State>,
     traffic: watch::Receiver<Traffic>,
     shared: watch::Receiver<Option<TunnelPlan>>,
@@ -227,8 +236,11 @@ impl Handle {
             .ok()
     }
 
-    /// Disconnects, removing the guard.
+    /// Disconnects, removing the guard. The state is `Disconnecting` until
+    /// the supervisor has.
     pub async fn disconnect(&self) {
+        self.states
+            .send_if_modified(|state| replace(state, State::Disconnecting));
         let _ = self.commands.send(Command::Disconnect).await;
     }
 
@@ -267,7 +279,7 @@ where
         wallet,
         reach,
         daemon,
-        state: state_tx,
+        state: state_tx.clone(),
         traffic: traffic_tx,
         shared: shared_tx,
         worked: None,
@@ -277,6 +289,7 @@ where
     tokio::spawn(supervisor.run(rx));
     Handle {
         commands,
+        states: state_tx,
         state,
         traffic,
         shared,
@@ -444,7 +457,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         // Sessions in a row lost to another device's hold on their slot.
         let mut overlaps = 0;
         loop {
-            let opened = self.open(&settings, &guard, &avoid).await;
+            let opened = match self.attempt(&settings, &guard, &avoid, commands).await {
+                Ok(opened) => opened,
+                Err(command) => return *command,
+            };
             // Opening is not cancelled midway — a session half opened would
             // be left for its Control Plane to sweep — so a command waits.
             if let Ok(command) = commands.try_recv() {
@@ -666,28 +682,34 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         live.end();
     }
 
-    /// Opens the route's sessions and brings up a tunnel that carries
-    /// their traffic.
-    async fn open(
+    /// Chooses the route and opens it. Choosing asks the Control Planes for
+    /// nothing yet, so a command that arrives meanwhile cuts it short and
+    /// comes back as `Err`.
+    async fn attempt(
         &mut self,
         settings: &Settings,
         guard: &GuardPolicy,
         avoid: &HashSet<StarId>,
+        commands: &mut mpsc::Receiver<Command>,
+    ) -> Result<Result<Live, Refusal>, Box<Option<Command>>> {
+        let route = tokio::select! {
+            command = commands.recv() => return Err(Box::new(command)),
+            route = self.route(settings, avoid) => route,
+        };
+        Ok(match route {
+            Ok(route) => self.open(route, settings, guard).await,
+            Err(refused) => Err(refused),
+        })
+    }
+
+    /// Opens the route's sessions and brings up a tunnel that carries
+    /// their traffic.
+    async fn open(
+        &mut self,
+        route: Vec<Pick>,
+        settings: &Settings,
+        guard: &GuardPolicy,
     ) -> Result<Live, Refusal> {
-        // Each hop holds one of the subscription's slots.
-        if settings.access == Access::Anonymous && settings.route.len() > self.slots(settings).await
-        {
-            return Err(Refusal::Lasting(Problem::new(
-                problem::Kind::NoFreeSlot,
-                "the route has more hops than the subscription has slots",
-            )));
-        }
-        // Every hop is placed here, a single one too: a session on a right
-        // opens only at the Control Plane its node is connected to, so the
-        // node and its Control Plane are chosen together, from every Control
-        // Plane's list. Asking one Control Plane for a country fails whenever
-        // the country's nodes are connected to another.
-        let route = self.route(settings, avoid).await?;
         let entry_cp = route.first().map(|entry| entry.cp);
         let mut options = ConnectOptions::new().access(settings.access);
         if let Some(cover) = &settings.cover {
@@ -751,11 +773,25 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     }
 
     /// The nodes for the route the person asked for.
+    ///
+    /// Every hop is placed here, a single one too: a session on a right
+    /// opens only at the Control Plane its node is connected to, so the node
+    /// and its Control Plane are chosen together, from every Control Plane's
+    /// list. Asking one Control Plane for a country fails whenever the
+    /// country's nodes are connected to another.
     async fn route(
         &self,
         settings: &Settings,
         avoid: &HashSet<StarId>,
     ) -> Result<Vec<Pick>, Refusal> {
+        // Each hop holds one of the subscription's slots.
+        if settings.access == Access::Anonymous && settings.route.len() > self.slots(settings).await
+        {
+            return Err(Refusal::Lasting(Problem::new(
+                problem::Kind::NoFreeSlot,
+                "the route has more hops than the subscription has slots",
+            )));
+        }
         let offered = route::survey(&self.singula, &self.owners, &self.reach.stars()).await;
         if offered.is_empty() {
             return Err(Refusal::Transient {
@@ -1094,16 +1130,36 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         self.set(state);
     }
 
+    /// Sets the state; while `Disconnecting`, only to where the disconnect
+    /// ends.
     fn set(&self, state: State) {
         if !matches!(state, State::Connected { .. }) {
             self.shared.send_replace(None);
         }
-        self.state.send_if_modified(|current| {
-            let changed = *current != state;
-            *current = state;
-            changed
-        });
+        self.state
+            .send_if_modified(|current| replace(current, state));
     }
+}
+
+/// Moves `current` to `next` if that is a move the states make; whether it
+/// changed. `Disconnecting` comes only from a live state, and leads only to
+/// where a disconnect ends.
+fn replace(current: &mut State, next: State) -> bool {
+    let allowed = match (&*current, &next) {
+        (_, State::Disconnecting) => matches!(
+            current,
+            State::Connecting | State::Connected { .. } | State::Holding { .. }
+        ),
+        (State::Disconnecting, next) => {
+            matches!(next, State::Disconnected | State::Failed { .. })
+        }
+        _ => true,
+    };
+    if !allowed || *current == next {
+        return false;
+    }
+    *current = next;
+    true
 }
 
 /// Whether an SDK error is worth retrying.
@@ -1220,6 +1276,28 @@ mod tests {
             .iter()
             .map(|e| (e.hop, e.address.octets()[3]))
             .collect()
+    }
+
+    #[test]
+    fn a_disconnect_shows_at_once_and_is_not_undone_by_an_attempt_ending() {
+        let holding = || State::Holding {
+            problem: Problem::new(problem::Kind::Offline, "x"),
+        };
+        let mut state = holding();
+        assert!(replace(&mut state, State::Disconnecting));
+        // The attempt under way ends, in success or not: still disconnecting.
+        assert!(!replace(&mut state, State::Connecting));
+        assert!(!replace(&mut state, holding()));
+        assert_eq!(state, State::Disconnecting);
+        assert!(replace(&mut state, State::Disconnected));
+
+        // Nothing to disconnect: the state stays as it is.
+        assert!(!replace(&mut state, State::Disconnecting));
+        assert_eq!(state, State::Disconnected);
+        let mut failed = State::Failed {
+            problem: Problem::new(problem::Kind::Offline, "x"),
+        };
+        assert!(!replace(&mut failed, State::Disconnecting));
     }
 
     #[test]

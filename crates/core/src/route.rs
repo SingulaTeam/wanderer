@@ -25,6 +25,11 @@ use tokio::task::JoinSet;
 /// How long a Control Plane has to list its nodes.
 const LIST_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How long the others have once one Control Plane has listed nodes: long
+/// enough for the ones that answer to widen the choice, short enough that a
+/// silent one does not hold the connection.
+const LIST_GRACE: Duration = Duration::from_millis(1500);
+
 /// The most hops a route may have.
 pub const MAX_HOPS: usize = wanderer_tunnel::plan::MAX_HOPS;
 
@@ -198,8 +203,9 @@ impl Owners {
 }
 
 /// Every node the Control Planes `cps` hold and can serve now, with their
-/// owners. A Control Plane that does not answer in time, or a Star whose
-/// owner cannot be read, is left out.
+/// owners. A Control Plane that does not answer in time — within
+/// [`LIST_GRACE`] of the first that offered a node — or a Star whose owner
+/// cannot be read, is left out.
 pub async fn survey<R, S>(singula: &Singula<R, S>, owners: &Owners, cps: &[StarId]) -> Vec<Offered>
 where
     R: singula::chain::Rpc + 'static,
@@ -218,7 +224,18 @@ where
         });
     }
     let mut offered = Vec::new();
-    while let Some(listed) = lists.join_next().await {
+    let mut until = None;
+    loop {
+        let next = match until {
+            None => lists.join_next().await,
+            Some(until) => match tokio::time::timeout_at(until, lists.join_next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+        };
+        let Some(listed) = next else {
+            break;
+        };
         let Ok(Some((cp, nodes))) = listed else {
             continue;
         };
@@ -237,6 +254,9 @@ where
                 load: node.load,
                 node_owner,
             });
+        }
+        if until.is_none() && !offered.is_empty() {
+            until = Some(tokio::time::Instant::now() + LIST_GRACE);
         }
     }
     offered

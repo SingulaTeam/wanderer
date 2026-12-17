@@ -31,6 +31,8 @@ export const ru: Strings = {
 	protected: 'Защищено',
 	reconnecting: 'Переподключение',
 	reconnectingDetail: 'Ничего не выйдет с устройства, пока туннель не вернётся. Делать ничего не нужно.',
+	disconnecting: 'Отключение…',
+	disconnectingDetail: 'Доводим начатый запрос до конца. Пока он не закончится, блокировка держит трафик.',
 	stopped: 'Остановлено',
 	whatHappened: 'Что случилось',
 	killSwitchHolding: 'Kill switch держит трафик',
