@@ -20,6 +20,16 @@ body,
 	color-scheme: dark;
 }
 
+/* The QR scanner draws the camera under the page: while it is up, only its
+   overlay is shown, on a see-through page. */
+html.scanning,
+html.scanning body {
+	background: transparent;
+}
+html.scanning #root {
+	visibility: hidden;
+}
+
 ::selection {
 	background: rgba(254, 80, 1, 0.3);
 }

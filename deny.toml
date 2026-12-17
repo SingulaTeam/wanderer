@@ -51,6 +51,9 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "Zlib",
+    # Boost: permissive, no notice needed in a binary (clipboard-win, through
+    # the clipboard plugin).
+    "BSL-1.0",
 ]
 confidence-threshold = 0.9
 
