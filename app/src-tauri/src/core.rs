@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use singula::Address;
 use singula::chain::{Chain, GasOp, HttpRpc, Network, Payment, TokenId, front};
 use singula::client::store::FileStore;
-use singula::client::{Access, ControlPlaneClient, Singula};
+use singula::client::{ControlPlaneClient, Singula};
 use tauri::{AppHandle, Emitter as _, Manager as _};
 use tokio::sync::{Mutex, watch};
 #[cfg(desktop)]
@@ -933,7 +933,6 @@ impl Core {
                 password: p.password.clone(),
             });
         supervisor::Settings {
-            access: Access::Anonymous,
             route: s
                 .route
                 .iter()

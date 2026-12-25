@@ -67,7 +67,7 @@ use singula::chain::{Clock, HttpRpc};
 use singula::client::store::Store;
 use singula::client::wallet::Wallet;
 use singula::client::{
-    Access, ClientError, ConnectOptions, Connection, Country, EndReason, Event, Singula,
+    ClientError, ConnectOptions, Connection, Country, EndReason, Event, Singula,
 };
 use singula::journal::CloseReason;
 use tokio::sync::{mpsc, watch};
@@ -118,8 +118,6 @@ pub struct Traffic {
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Anonymous, or by wallet.
-    pub access: Access,
     /// A country for each hop, entry first; `None` for any. Empty is one hop
     /// anywhere.
     pub route: Vec<Option<Country>>,
@@ -446,7 +444,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         self.notice = None;
         self.set(State::Connecting);
 
-        if let Err(problem) = self.prepare(&settings, &guard).await {
+        if let Err(problem) = self.prepare(&guard).await {
             self.off(State::Failed { problem }).await;
             return commands.recv().await;
         }
@@ -494,9 +492,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                         ended @ (Exit::Unacknowledged(_) | Exit::Closed(_)) => {
                             let lived = started.elapsed();
                             let slots = (&mut overlaps, &mut avoid);
-                            if let Err(problem) =
-                                self.ended(ended, live, lived, slots, &settings).await
-                            {
+                            if let Err(problem) = self.ended(ended, live, lived, slots).await {
                                 self.off(State::Failed { problem }).await;
                                 return commands.recv().await;
                             }
@@ -553,13 +549,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     /// provider's servers — and the guard would block that, so it comes
     /// first. The anonymous identity is kept once derived, so this asks the
     /// wallet only the first time.
-    async fn prepare(&mut self, settings: &Settings, guard: &GuardPolicy) -> Result<(), Problem> {
-        if settings.access == Access::Anonymous {
-            if let Err(e) = self.singula.identity(&*self.wallet).await {
-                let (Refusal::Lasting(problem) | Refusal::Transient { problem, .. }) =
-                    refusal(&e, &self.clock());
-                return Err(problem);
-            }
+    async fn prepare(&mut self, guard: &GuardPolicy) -> Result<(), Problem> {
+        if let Err(e) = self.singula.identity(&*self.wallet).await {
+            let (Refusal::Lasting(problem) | Refusal::Transient { problem, .. }) =
+                refusal(&e, &self.clock());
+            return Err(problem);
         }
         self.daemon
             .hold(guard)
@@ -576,14 +570,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         live: Live,
         lived: Duration,
         (overlaps, avoid): (&mut usize, &mut HashSet<StarId>),
-        settings: &Settings,
     ) -> Result<(), Problem> {
         match ended {
-            Exit::Unacknowledged(cp) => {
-                self.unacknowledged(cp, live, lived, overlaps, avoid, settings)
-                    .await
-            }
-            Exit::Closed(reason) => self.closed(reason, live, lived, overlaps, settings).await,
+            Exit::Unacknowledged(cp) => self.unacknowledged(cp, live, lived, overlaps, avoid).await,
+            Exit::Closed(reason) => self.closed(reason, live, lived, overlaps).await,
             _ => {
                 live.end();
                 Ok(())
@@ -601,12 +591,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         live: Live,
         lived: Duration,
         overlaps: &mut usize,
-        settings: &Settings,
     ) -> Result<(), Problem> {
         tracing::warn!("the network closed a session: {reason}");
         let notice = Notice::of_close(&reason);
         live.end();
-        self.slot_lost(notice == Some(Notice::SlotTaken), lived, overlaps, settings)
+        self.slot_lost(notice == Some(Notice::SlotTaken), lived, overlaps)
             .await?;
         self.notice = notice.map(|kind| Noticed {
             kind,
@@ -631,12 +620,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         lived: Duration,
         overlaps: &mut usize,
         avoid: &mut HashSet<StarId>,
-        settings: &Settings,
     ) -> Result<(), Problem> {
         tracing::warn!(%cp, "the Control Plane stopped acknowledging");
         avoid.insert(cp);
         live.end();
-        self.slot_lost(true, lived, overlaps, settings).await?;
+        self.slot_lost(true, lived, overlaps).await?;
         self.set(State::Holding {
             problem: Problem::new(
                 problem::Kind::Rerouting,
@@ -654,7 +642,6 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         taken: bool,
         lived: Duration,
         overlaps: &mut usize,
-        settings: &Settings,
     ) -> Result<(), Problem> {
         if lived >= OVERLAP_SETTLED {
             *overlaps = 0;
@@ -662,7 +649,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         if taken {
             *overlaps += 1;
         }
-        if *overlaps > self.slots(settings).await {
+        if *overlaps > self.slots().await {
             return Err(Problem::new(
                 problem::Kind::AllSessionsInUse,
                 "every slot is held by another device",
@@ -711,7 +698,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         guard: &GuardPolicy,
     ) -> Result<Live, Refusal> {
         let entry_cp = route.first().map(|entry| entry.cp);
-        let mut options = ConnectOptions::new().access(settings.access);
+        let mut options = ConnectOptions::new();
         if let Some(cover) = &settings.cover {
             options = options.cover(cover.clone());
         }
@@ -785,8 +772,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         avoid: &HashSet<StarId>,
     ) -> Result<Vec<Pick>, Refusal> {
         // Each hop holds one of the subscription's slots.
-        if settings.access == Access::Anonymous && settings.route.len() > self.slots(settings).await
-        {
+        if settings.route.len() > self.slots().await {
             return Err(Refusal::Lasting(Problem::new(
                 problem::Kind::NoFreeSlot,
                 "the route has more hops than the subscription has slots",
@@ -816,7 +802,6 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         pick: Pick,
     ) -> Result<(), Refusal> {
         let options = ConnectOptions::new()
-            .access(settings.access)
             .control_plane(pick.cp)
             .node(pick.node)
             .exit_leg();
@@ -1088,9 +1073,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     /// How many slots the subscription has: how many sessions it can hold at
     /// once. Without an answer, as many as a route can have, and the Control
     /// Planes decide.
-    async fn slots(&self, settings: &Settings) -> usize {
+    async fn slots(&self) -> usize {
         self.singula
-            .slots(&*self.wallet, settings.access)
+            .slots(&*self.wallet)
             .await
             .unwrap_or(usize::MAX)
     }
