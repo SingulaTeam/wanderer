@@ -7139,6 +7139,7 @@ version = "0.8.3"
 dependencies = [
  "base64 0.22.1",
  "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "singula",
@@ -7146,6 +7147,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wanderer-tunnel",
+ "webpki-root-certs",
 ]
 
 [[package]]

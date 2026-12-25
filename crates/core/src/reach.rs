@@ -10,8 +10,9 @@
 //!
 //! A Control Plane's name in a DNS query tells the local network who is being
 //! looked for, so the addresses are kept between runs and a name is asked
-//! about in the open only when nothing kept will do. They are brought up to
-//! date through the tunnel, by [`Reach::refresh`].
+//! about outside the tunnel only when nothing kept will do, and then over
+//! DNS-over-HTTPS where the network lets it through (see [`names`]). They are
+//! brought up to date through the tunnel, by [`Reach::refresh`].
 //!
 //! Once the tunnel is up these connections travel through it like all the
 //! rest: the addresses route into the TUN.
@@ -22,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use singula::StarId;
 use singula::chain::{ControlPlane, front};
 use wanderer_tunnel::{Endpoint, GuardPolicy};
+
+use crate::names::{self, Names};
 
 /// How many addresses are kept per name: enough to survive one being down,
 /// few enough that the guard stays narrow.
@@ -82,28 +85,18 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// Resolves `host` at `port`, keeping a few IPv4 addresses.
+    /// Resolves `host` at `port` by `names`, keeping a few IPv4 addresses.
     ///
     /// # Errors
     ///
     /// Fails when the name does not resolve to any IPv4 address.
-    pub async fn lookup(host: &str, port: u16) -> std::io::Result<Self> {
-        let mut addresses: Vec<Ipv4Addr> = tokio::net::lookup_host((host, port))
-            .await?
-            .filter_map(|a| match a.ip() {
-                IpAddr::V4(ip) => Some(ip),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
-        addresses.dedup();
+    pub async fn lookup(names: &Names, host: &str, port: u16) -> std::io::Result<Self> {
+        Ok(Self::keep(names.lookup(host).await?, port))
+    }
+
+    fn keep(mut addresses: Vec<Ipv4Addr>, port: u16) -> Self {
         addresses.truncate(ADDRESSES_PER_NAME);
-        if addresses.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("{host} has no IPv4 address"),
-            ));
-        }
-        Ok(Self { addresses, port })
+        Self { addresses, port }
     }
 
     /// The addresses, for the SDK's `at` constructors.
@@ -121,11 +114,12 @@ impl Resolved {
 
 impl Reach {
     /// Where every Control Plane in `control_planes` is: at the addresses
-    /// `known` has for the name it publishes, else where that name resolves.
+    /// `known` has for the name it publishes, else where `names` finds it.
     /// One that does not resolve is left out, as one that is down would be.
     pub async fn control_planes(
         control_planes: &[ControlPlane],
         known: &[ControlPlaneReach],
+        names: &Names,
     ) -> Vec<ControlPlaneReach> {
         let mut resolved = Vec::new();
         for cp in control_planes {
@@ -139,7 +133,7 @@ impl Reach {
             });
             let at = match kept {
                 Some(kept) => Ok(kept.at.clone()),
-                None => Resolved::lookup(host, port).await,
+                None => Resolved::lookup(names, host, port).await,
             };
             match at {
                 Ok(at) => resolved.push(ControlPlaneReach {
@@ -166,12 +160,12 @@ impl Reach {
             if cp.host.is_empty() {
                 continue;
             }
-            match Resolved::lookup(&cp.host, cp.at.port).await {
-                Ok(at) if at != cp.at => {
+            match names::system(&cp.host).await {
+                Ok(addresses) => {
+                    let at = Resolved::keep(addresses, cp.at.port);
+                    changed |= at != cp.at;
                     cp.at = at;
-                    changed = true;
                 }
-                Ok(_) => {}
                 Err(e) => tracing::debug!(star = %cp.star, "address not refreshed: {e}"),
             }
         }
@@ -332,11 +326,12 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_ipv4_only() {
-        let r = Resolved::lookup("127.0.0.1", 8545).await.unwrap();
+        let names = Names::new(&wanderer_tunnel::Resolver::default());
+        let r = Resolved::lookup(&names, "127.0.0.1", 8545).await.unwrap();
         assert_eq!(
             (r.addresses.as_slice(), r.port),
             (&[Ipv4Addr::LOCALHOST][..], 8545)
         );
-        assert!(Resolved::lookup("::1", 8545).await.is_err());
+        assert!(Resolved::lookup(&names, "::1", 8545).await.is_err());
     }
 }

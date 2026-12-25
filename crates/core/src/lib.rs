@@ -9,6 +9,7 @@
 //! - [`engine`]: what the supervisor asks of the half that runs the tunnel.
 //! - [`daemon`]: the socket to `wandererd`.
 //! - [`front`]: the relay to Control Planes' fronts, where they are blocked.
+//! - [`names`]: names looked up outside the tunnel, over DNS-over-HTTPS.
 //! - [`reach`]: the chain and the Control Planes, at addresses resolved
 //!   before the guard blocks DNS.
 //! - [`route`]: which nodes a chain runs through.
@@ -20,6 +21,7 @@
 pub mod daemon;
 pub mod engine;
 pub mod front;
+pub mod names;
 pub mod problem;
 pub mod reach;
 pub mod route;

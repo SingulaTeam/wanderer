@@ -19,6 +19,9 @@ All notable changes to Wanderer are recorded here. The format follows
 - Control Planes' addresses are kept between runs and refreshed through the
   tunnel; their names are looked up outside it only when no address is kept
   or none of the kept ones answers.
+- Names looked up outside the tunnel are asked over DNS-over-HTTPS, of the
+  resolver in the settings, or Cloudflare if that one is plain DNS. The
+  system's DNS is asked only if it does not answer within 3 seconds.
 
 ## [0.8.3] - 2026-12-17
 

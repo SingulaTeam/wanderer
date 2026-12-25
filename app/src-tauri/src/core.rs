@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, watch};
 #[cfg(desktop)]
 use wanderer_core::daemon::Daemon;
 use wanderer_core::engine::Engine as _;
+use wanderer_core::names::Names;
 use wanderer_core::problem::{Kind, Problem};
 use wanderer_core::reach::{ControlPlaneReach, Reach, Resolved};
 use wanderer_core::supervisor::{self, Handle, State};
@@ -492,9 +493,16 @@ impl Core {
         let port = parsed.port_or_known_default().unwrap_or(443);
         let cached: Option<Reach> = read_json(&self.data.join("reach.json"));
 
+        let resolver = self.settings().await.dns;
+        let names = Names::new(
+            &resolver
+                .as_deref()
+                .and_then(Resolver::parse)
+                .unwrap_or_default(),
+        );
         // Names resolve only while no guard holds; when the app starts under
         // one — it was closed while connected — the last addresses stand in.
-        let rpc_at = match Resolved::lookup(&host, port).await {
+        let rpc_at = match Resolved::lookup(&names, &host, port).await {
             Ok(r) => r,
             Err(e) => cached
                 .as_ref()
@@ -510,7 +518,7 @@ impl Core {
             .await
             .map_err(|e| format!("cannot list Control Planes: {e}"))?;
         let known = cached.map(|c| c.control_planes).unwrap_or_default();
-        let mut reached = Reach::control_planes(&control_planes, &known).await;
+        let mut reached = Reach::control_planes(&control_planes, &known, &names).await;
         if reached.is_empty() {
             reached.clone_from(&known);
         }
@@ -520,7 +528,7 @@ impl Core {
         let (mut relay, answered) = self.reach_all(&client, &control_planes, &reached).await;
         if !answered && !known.is_empty() {
             // Perhaps they moved since the addresses were kept.
-            let fresh = Reach::control_planes(&control_planes, &[]).await;
+            let fresh = Reach::control_planes(&control_planes, &[], &names).await;
             if !fresh.is_empty() && fresh != reached {
                 reached = fresh;
                 (relay, _) = self.reach_all(&client, &control_planes, &reached).await;

@@ -69,7 +69,7 @@
 
 use std::collections::HashSet;
 use std::future::Future as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -86,10 +86,12 @@ use singula::journal::CloseReason;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use wanderer_tunnel::ipc;
+use wanderer_tunnel::plan::MAX_ALLOWED_ENDPOINTS;
 use wanderer_tunnel::{EarlyExit, GuardPolicy, Hop, LanProxy, Resolver, TunnelPlan};
 
 use crate::daemon::DaemonError;
 use crate::engine::Engine;
+use crate::names::{self, Names};
 use crate::problem::{self, Notice, Problem};
 use crate::reach::Reach;
 use crate::route::{self, Owners, Pick, Wanted};
@@ -766,14 +768,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let tunnel = connection.tunnel();
         let address = match tunnel.address.parse::<Ipv4Addr>() {
             Ok(ip) => Some(ip),
-            // The guard blocks DNS; the daemon's own queries pass it.
-            Err(_) => match self.daemon.resolve(&tunnel.address).await {
-                Ok(addresses) => addresses.first().copied(),
-                Err(e) => {
-                    tracing::warn!(host = tunnel.address, "{e}");
-                    None
-                }
-            },
+            Err(_) => self.resolve_node(&tunnel.address, settings, guard).await,
         };
         let Some(address) = address else {
             self.ends.tell(connection);
@@ -816,6 +811,38 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
         self.announce(&live);
         Ok(live)
+    }
+
+    /// The address of a node published by the name `host`, asked beside the
+    /// tunnel, which is not up yet: over DNS-over-HTTPS, with the guard
+    /// letting out its resolver for just this query, or else by the daemon,
+    /// whose own plain queries pass the guard.
+    async fn resolve_node(
+        &mut self,
+        host: &str,
+        settings: &Settings,
+        guard: &GuardPolicy,
+    ) -> Option<Ipv4Addr> {
+        let names = Names::new(&settings.resolver);
+        let mut with_resolver = guard.clone();
+        with_resolver.allowed.truncate(MAX_ALLOWED_ENDPOINTS - 1);
+        with_resolver.allowed.push(names.endpoint());
+        let mut answered = None;
+        if self.daemon.hold(&with_resolver).await.is_ok() {
+            answered = names.over_https(host).await;
+        }
+        if let Err(e) = self.daemon.hold(guard).await {
+            tracing::warn!("holding: {e}");
+        }
+        let addresses = match answered {
+            Some(answered) => answered.map_err(|e| e.to_string()),
+            None => self.daemon.resolve(host).await.map_err(|e| e.to_string()),
+        };
+        addresses
+            .inspect_err(|e| tracing::warn!(host, "{e}"))
+            .ok()?
+            .first()
+            .copied()
     }
 
     /// The nodes for the route the person asked for.
@@ -1278,14 +1305,11 @@ fn silent(node: StarId) -> Refusal {
 
 /// `host`'s first IPv4 address, by the system's resolver.
 async fn resolve_through_tunnel(host: &str) -> Option<Ipv4Addr> {
-    let addresses = tokio::time::timeout(VERIFY_TIMEOUT, tokio::net::lookup_host((host, 443)))
+    let addresses = tokio::time::timeout(VERIFY_TIMEOUT, names::system(host))
         .await
         .ok()?
         .ok()?;
-    addresses.into_iter().find_map(|a| match a.ip() {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(_) => None,
-    })
+    addresses.first().copied()
 }
 
 /// The next event of any of `connections`.
