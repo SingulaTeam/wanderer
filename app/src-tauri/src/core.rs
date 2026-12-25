@@ -1049,6 +1049,8 @@ async fn disconnect_and_wait(handle: &Handle) {
     handle.disconnect().await;
     let done = state.wait_for(|s| matches!(s, State::Disconnected | State::Failed { .. }));
     let _ = tokio::time::timeout(Duration::from_secs(10), done).await;
+    // The app may be about to exit, or to connect anew.
+    let _ = tokio::time::timeout(Duration::from_secs(3), handle.sessions_ended()).await;
 }
 
 /// What runs the tunnel: the daemon at its socket, which

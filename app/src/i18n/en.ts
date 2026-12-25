@@ -203,7 +203,8 @@ export const en = {
 		offline: (_: string | null) => 'The network could not be reached. Check the connection and try again.',
 		no_subscription: (_: string | null) =>
 			'This wallet has no subscription for the whole of today: none yet, not activated, or ending today. Buy, activate or renew one.',
-		all_sessions_in_use: (_: string | null) => 'Your other devices are using every connection of your subscription.',
+		all_sessions_in_use: (_: string | null) => 'Your other devices are using every connection of your subscription. One that was closed or lost its network frees up within a minute.',
+		too_many_in_a_row: (_: string | null) => 'Too many connections in a row. The next one opens within a minute.',
 		no_free_slot: (_: string | null) =>
 			'Each hop of the route needs a connection of your subscription, and it has fewer. Shorten the route or add a connection.',
 		gas_budget: (when: string | null) =>

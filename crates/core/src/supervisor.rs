@@ -36,12 +36,19 @@
 //! whole chain is rebuilt. Each hop holds one of the subscription's slots,
 //! so a route has at most as many hops as the subscription has slots.
 //!
-//! The network may close a session itself: its pings lost, another device on
-//! its slot, its traffic over the network's limit. Wanderer reconnects as for
-//! a lost tunnel and says what happened once connected again — except when
-//! every slot has been lost in turn to the person's other devices, when it
-//! stops rather than take a slot from them. Another device on the slot shows
-//! as acknowledgements that stop: the SDK then tries the other slots first.
+//! A session is ended the moment the connection is: its Control Plane is
+//! told, and its slot is free for the next, on this device or another. The
+//! hops after the entry are ended through the chain while it is up, last hop
+//! first, and with no message once it is down: their Control Planes never
+//! hear from this device directly.
+//!
+//! The network may close a session itself: its pings lost, or another device
+//! first on its slot. Wanderer reconnects as for a lost tunnel and says what
+//! happened once connected again. A slot carries one session at a time, so
+//! while the person's other devices are on every slot no session opens; a
+//! device that vanished — this one, before a restart — leaves its slot in
+//! about a minute, so Wanderer keeps asking for a little longer than that
+//! before it says so and stops.
 //!
 //! A connection can be shared: [`Handle::share`] is a link to the running
 //! chain, and another device brings it up with [`Handle::join`]. That device
@@ -93,9 +100,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(20);
 const CHECKS_TO_LOSE: u32 = 2;
 /// Failed pings in a row that call for an end-to-end check now.
 const PINGS_TO_CHECK: u32 = 2;
-/// How long a session must have run for another device's hold on its slot
-/// to count as settled: slots lost after that start a fresh count.
-const OVERLAP_SETTLED: Duration = Duration::from_secs(10 * 60);
+/// How long every slot may be in use before Wanderer stops asking: the
+/// network frees the slot of a device that vanished after a minute.
+const IN_USE_FOR: Duration = Duration::from_secs(90);
+/// How long a hop's Control Plane may take to hear, through the chain, that
+/// its session is over: the person's network waits for it.
+const HOP_END_TIMEOUT: Duration = Duration::from_secs(2);
 /// Waits between attempts to open a session, growing to the last.
 const BACKOFF: [Duration; 6] = [
     Duration::from_secs(1),
@@ -201,6 +211,33 @@ pub struct Handle {
     state: watch::Receiver<State>,
     traffic: watch::Receiver<Traffic>,
     shared: watch::Receiver<Option<TunnelPlan>>,
+    ends: Ends,
+}
+
+/// Sessions whose Control Planes are being told, in the background, that they
+/// are over.
+#[derive(Clone)]
+struct Ends(Arc<watch::Sender<usize>>);
+
+impl Ends {
+    fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+
+    /// Ends the session of `connection`, already closed to this device.
+    fn tell(&self, connection: Connection) {
+        let told = connection.close();
+        self.0.send_modify(|n| *n += 1);
+        let ends = self.clone();
+        tokio::spawn(async move {
+            told.await;
+            ends.0.send_modify(|n| *n -= 1);
+        });
+    }
+
+    async fn all_told(&self) {
+        let _ = self.0.subscribe().wait_for(|n| *n == 0).await;
+    }
 }
 
 impl Handle {
@@ -242,6 +279,13 @@ impl Handle {
         let _ = self.commands.send(Command::Disconnect).await;
     }
 
+    /// Waits until the Control Planes have heard of every session that ended,
+    /// or could not be told: some seconds at most. An app about to exit waits
+    /// for this, or the network finds its session gone only a minute later.
+    pub async fn sessions_ended(&self) {
+        self.ends.all_told().await;
+    }
+
     /// The state, as it changes.
     #[must_use]
     pub fn state(&self) -> watch::Receiver<State> {
@@ -272,6 +316,7 @@ where
     let (state_tx, state) = watch::channel(State::Disconnected);
     let (traffic_tx, traffic) = watch::channel(Traffic { up: 0, down: 0 });
     let (shared_tx, shared) = watch::channel(None);
+    let ends = Ends::new();
     let supervisor = Supervisor {
         singula,
         wallet,
@@ -283,6 +328,7 @@ where
         worked: None,
         owners: Owners::default(),
         notice: None,
+        ends: ends.clone(),
     };
     tokio::spawn(supervisor.run(rx));
     Handle {
@@ -291,6 +337,7 @@ where
         state,
         traffic,
         shared,
+        ends,
     }
 }
 
@@ -310,6 +357,8 @@ struct Supervisor<S, W, E> {
     owners: Owners,
     /// What to show once connected again.
     notice: Option<Noticed>,
+    /// The sessions being ended.
+    ends: Ends,
 }
 
 /// Sessions with a tunnel that carries their traffic.
@@ -361,9 +410,16 @@ impl Live {
         entry
     }
 
-    fn end(self) {
-        for connection in self.connections {
-            end(connection);
+    /// Ends the sessions of the hops after the entry, last first: each one's
+    /// Control Plane is reached through the hops before it. `up` says whether
+    /// the chain is; if not, they are left without a word, which would come
+    /// from this device's own address.
+    async fn end_onward(&mut self, up: bool) {
+        let limit = if up { HOP_END_TIMEOUT } else { Duration::ZERO };
+        while self.connections.len() > 1 {
+            if let Some(last) = self.connections.pop() {
+                last.close_within(limit).await;
+            }
         }
     }
 }
@@ -452,8 +508,8 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let mut avoid = HashSet::new();
         let mut attempt = 0;
         let mut connected_before = false;
-        // Sessions in a row lost to another device's hold on their slot.
-        let mut overlaps = 0;
+        // Since when every slot has been in use by other devices.
+        let mut in_use_since = None;
         loop {
             let opened = match self.attempt(&settings, &guard, &avoid, commands).await {
                 Ok(opened) => opened,
@@ -463,7 +519,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             // be left for its Control Plane to sweep — so a command waits.
             if let Ok(command) = commands.try_recv() {
                 if let Ok(live) = opened {
-                    self.leave(live, &command).await;
+                    self.leave(live, Some(&command), &guard).await;
                 }
                 return Some(command);
             }
@@ -471,34 +527,26 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                 Ok(mut live) => {
                     attempt = 0;
                     connected_before = true;
-                    let started = tokio::time::Instant::now();
+                    in_use_since = None;
                     match self.keep(&mut live, &settings, &guard, commands).await {
                         Exit::Command(command) => {
-                            if let Some(command) = &command {
-                                self.leave(live, command).await;
-                            } else {
-                                live.end();
-                            }
+                            self.leave(live, command.as_ref(), &guard).await;
                             return command;
                         }
                         Exit::Lost(reason) => {
                             tracing::warn!("tunnel lost: {reason}");
                             avoid.extend(live.nodes());
-                            live.end();
+                            self.give_up(live, false, &guard).await;
                             self.set(State::Holding {
                                 problem: Problem::new(problem::Kind::Lost, reason),
                             });
                         }
                         ended @ (Exit::Unacknowledged(_) | Exit::Closed(_)) => {
-                            let lived = started.elapsed();
-                            let slots = (&mut overlaps, &mut avoid);
-                            if let Err(problem) = self.ended(ended, live, lived, slots).await {
-                                self.off(State::Failed { problem }).await;
-                                return commands.recv().await;
-                            }
+                            self.ended(&ended, &mut avoid);
+                            self.give_up(live, true, &guard).await;
                         }
                         Exit::Daemon(e) => {
-                            live.end();
+                            self.give_up(live, false, &guard).await;
                             self.off(State::Failed {
                                 problem: Problem::of_daemon(&e),
                             })
@@ -530,6 +578,15 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     avoid: star,
                 }) => {
                     tracing::warn!("no session: {}", problem.detail);
+                    if problem.kind == problem::Kind::AllSessionsInUse {
+                        let since = in_use_since.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() >= IN_USE_FOR {
+                            self.off(State::Failed { problem }).await;
+                            return commands.recv().await;
+                        }
+                    } else {
+                        in_use_since = None;
+                    }
                     avoid.extend(star);
                     self.set(State::Holding { problem });
                     let wait = BACKOFF[attempt.min(BACKOFF.len() - 1)];
@@ -562,111 +619,66 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .map_err(|e| Problem::of_daemon(&e))
     }
 
-    /// Deals with a live session that ended after `lived` because its
-    /// acknowledgements stopped or the network closed it; `Err` to stop.
-    async fn ended(
-        &mut self,
-        ended: Exit,
-        live: Live,
-        lived: Duration,
-        (overlaps, avoid): (&mut usize, &mut HashSet<StarId>),
-    ) -> Result<(), Problem> {
-        match ended {
-            Exit::Unacknowledged(cp) => self.unacknowledged(cp, live, lived, overlaps, avoid).await,
-            Exit::Closed(reason) => self.closed(reason, live, lived, overlaps).await,
-            _ => {
-                live.end();
-                Ok(())
+    /// Notes why a live session ended without the person's say: what to tell
+    /// them once connected again, and what the next attempt goes around.
+    fn ended(&mut self, ended: &Exit, avoid: &mut HashSet<StarId>) {
+        let problem = match ended {
+            Exit::Closed(reason) => {
+                tracing::warn!("the network closed a session: {reason}");
+                self.notice = Notice::of_close(reason).map(|kind| Noticed {
+                    kind,
+                    at: singula::UnixTime::now().0,
+                });
+                Problem::new(problem::Kind::Lost, reason.to_string())
             }
+            // It would soon cost the node its pay and the session its node:
+            // the next attempt goes through another Control Plane, and the
+            // person sees only a reconnect.
+            Exit::Unacknowledged(cp) => {
+                tracing::warn!(%cp, "the Control Plane stopped acknowledging");
+                avoid.insert(*cp);
+                Problem::new(
+                    problem::Kind::Rerouting,
+                    format!("Control Plane {cp} stopped acknowledging"),
+                )
+            }
+            _ => return,
+        };
+        self.set(State::Holding { problem });
+    }
+
+    /// Ends the sessions of a chain this device moves on from, with the guard
+    /// holding. `up` says whether the chain may still carry traffic.
+    async fn give_up(&mut self, mut live: Live, up: bool, guard: &GuardPolicy) {
+        live.end_onward(up).await;
+        // Down before the entry's session: its node stops serving it the
+        // moment it ends, and what goes through the tunnel then, the answer
+        // included, is lost.
+        if let Err(e) = self.daemon.hold(guard).await {
+            tracing::warn!("holding: {e}");
+        }
+        self.end_entry(live);
+    }
+
+    /// Ends what is left of `live`, its entry's session, in the background.
+    fn end_entry(&self, live: Live) {
+        for connection in live.connections {
+            self.ends.tell(connection);
         }
     }
 
-    /// Deals with a session the network closed for `reason` after `lived`:
-    /// keeps what to tell the person once connected again, and stops —
-    /// `Err` — when every slot has been lost in turn to another device,
-    /// since trying on would only take a slot from it.
-    async fn closed(
-        &mut self,
-        reason: CloseReason,
-        live: Live,
-        lived: Duration,
-        overlaps: &mut usize,
-    ) -> Result<(), Problem> {
-        tracing::warn!("the network closed a session: {reason}");
-        let notice = Notice::of_close(&reason);
-        live.end();
-        self.slot_lost(notice == Some(Notice::SlotTaken), lived, overlaps)
-            .await?;
-        self.notice = notice.map(|kind| Noticed {
-            kind,
-            at: singula::UnixTime::now().0,
-        });
-        self.set(State::Holding {
-            problem: Problem::new(problem::Kind::Lost, reason.to_string()),
-        });
-        Ok(())
-    }
-
-    /// Gives up a session whose Control Plane `cp` stopped acknowledging its
-    /// pings, which would soon cost the node its pay and the session its
-    /// node: another device's session on the slot, most likely, or a
-    /// failing Control Plane. The next attempt takes another slot first and
-    /// goes through another Control Plane; the person sees only a reconnect,
-    /// unless every slot has been lost in turn to other devices.
-    async fn unacknowledged(
-        &mut self,
-        cp: StarId,
-        live: Live,
-        lived: Duration,
-        overlaps: &mut usize,
-        avoid: &mut HashSet<StarId>,
-    ) -> Result<(), Problem> {
-        tracing::warn!(%cp, "the Control Plane stopped acknowledging");
-        avoid.insert(cp);
-        live.end();
-        self.slot_lost(true, lived, overlaps).await?;
-        self.set(State::Holding {
-            problem: Problem::new(
-                problem::Kind::Rerouting,
-                format!("Control Plane {cp} stopped acknowledging"),
-            ),
-        });
-        Ok(())
-    }
-
-    /// Counts a session that ended after `lived`, `taken` if another device
-    /// most likely took its slot; `Err` once more have been taken in a row
-    /// than the subscription has slots.
-    async fn slot_lost(
-        &self,
-        taken: bool,
-        lived: Duration,
-        overlaps: &mut usize,
-    ) -> Result<(), Problem> {
-        if lived >= OVERLAP_SETTLED {
-            *overlaps = 0;
-        }
-        if taken {
-            *overlaps += 1;
-        }
-        if *overlaps > self.slots().await {
-            return Err(Problem::new(
-                problem::Kind::AllSessionsInUse,
-                "every slot is held by another device",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Leaves a live session because `command` arrived. A disconnect takes
-    /// the tunnel and the guard down first — the person gets their network
-    /// back at once — and the session is ended in the background, which may
-    /// take a Control Plane a while to answer.
-    async fn leave(&mut self, live: Live, command: &Command) {
-        if matches!(command, Command::Disconnect) {
+    /// Leaves a live session because `command` arrived, or no more will. A
+    /// disconnect takes the tunnel and the guard down before the entry's
+    /// session ends — the person gets their network back at once — and its
+    /// Control Plane hears of it in the background.
+    async fn leave(&mut self, mut live: Live, command: Option<&Command>, guard: &GuardPolicy) {
+        if matches!(command, Some(Command::Disconnect) | None) {
+            live.end_onward(true).await;
             self.off(State::Disconnected).await;
+            self.end_entry(live);
+        } else {
+            self.give_up(live, true, guard).await;
         }
-        live.end();
     }
 
     /// Chooses the route and opens it. Choosing asks the Control Planes for
@@ -728,7 +740,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             },
         };
         let Some(address) = address else {
-            end(connection);
+            self.ends.tell(connection);
             return Err(unresolved(node));
         };
         let mut live = Live {
@@ -741,17 +753,17 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         match self.bring_up(&mut live, settings, guard).await {
             Ok(true) => {}
             Ok(false) => {
-                live.end();
+                self.end_entry(live);
                 return Err(silent(node));
             }
             Err(e) => {
-                live.end();
+                self.end_entry(live);
                 return Err(Refusal::Lasting(Problem::of_daemon(&e)));
             }
         }
         for &pick in route.iter().skip(1) {
             if let Err(refused) = self.extend(&mut live, settings, guard, pick).await {
-                live.end();
+                self.give_up(live, true, guard).await;
                 return Err(refused);
             }
         }
@@ -810,13 +822,20 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .connect(&*self.wallet, options)
             .await
             .map_err(|e| match refusal_at(&e, &self.clock(), pick.cp) {
+                // The node has no part in what the slots refuse.
                 Refusal::Transient {
                     problem,
                     avoid: None,
-                } => Refusal::Transient {
-                    problem,
-                    avoid: Some(pick.node),
-                },
+                } if !matches!(
+                    problem.kind,
+                    problem::Kind::AllSessionsInUse | problem::Kind::TooManyInARow
+                ) =>
+                {
+                    Refusal::Transient {
+                        problem,
+                        avoid: Some(pick.node),
+                    }
+                }
                 other => other,
             })?;
         let tunnel = connection.tunnel();
@@ -828,7 +847,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             Err(_) => resolve_through_tunnel(&tunnel.address).await,
         };
         let Some(hop) = address.and_then(|ip| Offer::from(tunnel).hop(ip)) else {
-            end(connection);
+            connection.close_within(HOP_END_TIMEOUT).await;
             return Err(unresolved(pick.node));
         };
         live.onward.push(hop);
@@ -1222,12 +1241,6 @@ async fn next_event(connections: &mut [Connection]) -> Option<Event> {
         Poll::Pending
     })
     .await
-}
-
-/// Ends a session in the background: its end is a courtesy to the Control
-/// Plane, and nothing here waits on it.
-fn end(connection: Connection) {
-    tokio::spawn(connection.close());
 }
 
 #[cfg(test)]

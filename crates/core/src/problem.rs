@@ -42,8 +42,11 @@ pub enum Kind {
     /// subscription ends today.
     NoSubscription,
     /// Every slot of the subscription is held by another of the person's
-    /// devices.
+    /// devices, or by this one's last session until the network finds it
+    /// gone.
     AllSessionsInUse,
+    /// Too many sessions opened in a row; the next opens within a minute.
+    TooManyInARow,
     /// The route has more hops than the subscription has slots: each hop
     /// holds one.
     NoFreeSlot,
@@ -116,6 +119,8 @@ impl Problem {
             | ClientError::Chain(_) => Kind::Offline,
             ClientError::NotRegistered => Kind::NoSubscription,
             ClientError::NoFreeSlot => Kind::NoFreeSlot,
+            ClientError::RightInUse => Kind::AllSessionsInUse,
+            ClientError::RateLimited => Kind::TooManyInARow,
             ClientError::NotAdmitting => Kind::Rerouting,
             ClientError::NodeAnswer { .. } => Kind::Node,
             ClientError::Store(_) => Kind::Storage,
@@ -167,9 +172,7 @@ impl Notice {
     pub fn of_close(reason: &CloseReason) -> Option<Self> {
         match reason {
             CloseReason::NoPings => Some(Self::PingsLost),
-            // The node got no acknowledged receipt for the session: most
-            // likely another device's session on the slot stopped them.
-            CloseReason::NodeNotGrowing => Some(Self::SlotTaken),
+            CloseReason::RightInUse => Some(Self::SlotTaken),
             CloseReason::SharedCredentials => Some(Self::SharedCredentials),
             CloseReason::TrafficLimit => Some(Self::TrafficLimit),
             _ => None,
@@ -272,7 +275,9 @@ mod tests {
             (CloseReason::Terminated, None),
             (CloseReason::RightEnded, None),
             (CloseReason::NoPings, Some(Notice::PingsLost)),
-            (CloseReason::NodeNotGrowing, Some(Notice::SlotTaken)),
+            (CloseReason::NodeNotGrowing, None),
+            (CloseReason::ClientEnded, None),
+            (CloseReason::RightInUse, Some(Notice::SlotTaken)),
             (
                 CloseReason::SharedCredentials,
                 Some(Notice::SharedCredentials),
@@ -292,6 +297,10 @@ mod tests {
         assert_eq!(
             Problem::of_client(&ClientError::Wallet(WalletError::Declined), &CLOCK).kind,
             Kind::Declined
+        );
+        assert_eq!(
+            Problem::of_client(&ClientError::RightInUse, &CLOCK).kind,
+            Kind::AllSessionsInUse
         );
     }
 }
