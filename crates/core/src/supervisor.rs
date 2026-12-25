@@ -25,13 +25,19 @@
 //! when none carries traffic is the session given up and a new one opened,
 //! on another node.
 //!
+//! Every ping goes through the tunnel, the first of each session included:
+//! while it is up the guard lets the app reach nothing beside it, and while
+//! it is down the pings are paused. A session lives a minute without one, so
+//! the ways to a node are tried for a little less than that; those that did
+//! not get through are tried last the next time.
+//!
 //! Every hop's node is chosen with its Control Plane, from the lists of all
 //! of them: a session on a right opens only at the Control Plane its node is
 //! connected to.
 //!
 //! A route of several hops is opened one hop at a time, each session asked
 //! for through the hops already up: the Control Plane of a hop sees the hop
-//! before it, never the person. Its pings keep to that path — traffic to a
+//! before it, never the person. Its pings keep to that path: traffic to a
 //! hop's Control Plane leaves the chain at that hop. If any hop is lost, the
 //! whole chain is rebuilt. Each hop holds one of the subscription's slots,
 //! so a route has at most as many hops as the subscription has slots.
@@ -88,7 +94,7 @@ use crate::problem::{self, Notice, Problem};
 use crate::reach::Reach;
 use crate::route::{self, Owners, Pick, Wanted};
 use crate::share;
-use crate::transport::{Candidate, Choice, Kind, Offer};
+use crate::transport::{Blocked, Candidate, Choice, Kind, Offer};
 
 /// How long the Control Plane has to answer through a new tunnel.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -100,6 +106,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(20);
 const CHECKS_TO_LOSE: u32 = 2;
 /// Failed pings in a row that call for an end-to-end check now.
 const PINGS_TO_CHECK: u32 = 2;
+/// How long the ways to a node are tried on one session: the network closes
+/// it a minute after its last ping, and none is sent meanwhile.
+const TRY_WAYS_FOR: Duration = Duration::from_secs(50);
 /// How long every slot may be in use before Wanderer stops asking: the
 /// network frees the slot of a device that vanished after a minute.
 const IN_USE_FOR: Duration = Duration::from_secs(90);
@@ -326,6 +335,7 @@ where
         traffic: traffic_tx,
         shared: shared_tx,
         worked: None,
+        blocked: Blocked::default(),
         owners: Owners::default(),
         notice: None,
         ends: ends.clone(),
@@ -353,6 +363,8 @@ struct Supervisor<S, W, E> {
     shared: watch::Sender<Option<TunnelPlan>>,
     /// The transport that carried traffic last.
     worked: Option<Kind>,
+    /// The ways that got nothing through lately.
+    blocked: Blocked,
     /// Stars' owners, for routes.
     owners: Owners,
     /// What to show once connected again.
@@ -383,6 +395,17 @@ impl Live {
         self.connections
             .last()
             .map_or(StarId(0), Connection::control_plane)
+    }
+
+    /// Stops every session's pings: the tunnel they travel through is about
+    /// to go.
+    fn pause_pings(&self) {
+        self.connections.iter().for_each(Connection::pause_pings);
+    }
+
+    /// Lets every session ping, through the tunnel that is up.
+    fn resume_pings(&self) {
+        self.connections.iter().for_each(Connection::resume_pings);
     }
 
     fn nodes(&self) -> Vec<StarId> {
@@ -448,6 +471,16 @@ fn early_exits(cps: &[StarId], reach: &Reach) -> Vec<EarlyExit> {
     }
     exits.truncate(wanderer_tunnel::plan::MAX_EARLY_EXITS);
     exits
+}
+
+/// What trying the ways to a node came to.
+enum Reached {
+    /// The tunnel is up and carries traffic.
+    Yes,
+    /// No way got anything through.
+    No,
+    /// None did in the time the session has without a ping; some are left.
+    OutOfTime,
 }
 
 /// Why keeping a session stopped.
@@ -651,6 +684,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     /// holding. `up` says whether the chain may still carry traffic.
     async fn give_up(&mut self, mut live: Live, up: bool, guard: &GuardPolicy) {
         live.end_onward(up).await;
+        live.pause_pings();
         // Down before the entry's session: its node stops serving it the
         // moment it ends, and what goes through the tunnel then, the answer
         // included, is lost.
@@ -674,6 +708,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     async fn leave(&mut self, mut live: Live, command: Option<&Command>, guard: &GuardPolicy) {
         if matches!(command, Some(Command::Disconnect) | None) {
             live.end_onward(true).await;
+            live.pause_pings();
             self.off(State::Disconnected).await;
             self.end_entry(live);
         } else {
@@ -710,7 +745,8 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         guard: &GuardPolicy,
     ) -> Result<Live, Refusal> {
         let entry_cp = route.first().map(|entry| entry.cp);
-        let mut options = ConnectOptions::new();
+        // Its first ping waits for the tunnel.
+        let mut options = ConnectOptions::new().pings_paused();
         if let Some(cover) = &settings.cover {
             options = options.cover(cover.clone());
         }
@@ -751,10 +787,21 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             entry: None,
         };
         match self.bring_up(&mut live, settings, guard).await {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Reached::Yes) => {}
+            Ok(Reached::No) => {
                 self.end_entry(live);
                 return Err(silent(node));
+            }
+            // The node may be fine: the ways left are tried first next time.
+            Ok(Reached::OutOfTime) => {
+                self.end_entry(live);
+                return Err(Refusal::Transient {
+                    problem: Problem::new(
+                        problem::Kind::Node,
+                        "no way tried so far carries traffic",
+                    ),
+                    avoid: None,
+                });
             }
             Err(e) => {
                 self.end_entry(live);
@@ -857,7 +904,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             return Err(silent(pick.node));
         };
         let plan = live.device_plan(entry, &self.reach, settings);
-        if let Err(e) = self.daemon.connect(&plan, guard).await {
+        if let Err(e) = self.daemon.connect(&plan, &guard.tunnel_only()).await {
             return Err(Refusal::Lasting(Problem::of_daemon(&e)));
         }
         if self.verify(live.exit_control_plane()).await {
@@ -869,17 +916,27 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     }
 
     /// Tries every way to reach the entry, with the hops after it, until one
-    /// carries traffic; `false` if none does, with the guard holding.
+    /// carries traffic, or the session has no time left; the guard holds if
+    /// none does. No session pings until one does.
     async fn bring_up(
         &mut self,
         live: &mut Live,
         settings: &Settings,
         guard: &GuardPolicy,
-    ) -> Result<bool, DaemonError> {
-        let candidates = live.offer.plans(live.node, settings.transport, self.worked);
-        for Candidate { cover, plan } in candidates {
+    ) -> Result<Reached, DaemonError> {
+        live.pause_pings();
+        let began = tokio::time::Instant::now();
+        let mut candidates = live.offer.plans(live.node, settings.transport, self.worked);
+        self.blocked.last(&mut candidates);
+        let mut reached = Reached::No;
+        for candidate in candidates {
+            if began.elapsed() >= TRY_WAYS_FOR {
+                reached = Reached::OutOfTime;
+                break;
+            }
+            let Candidate { cover, plan } = &candidate;
             let whole = live.device_plan(plan.clone(), &self.reach, settings);
-            match self.daemon.connect(&whole, guard).await {
+            match self.daemon.connect(&whole, &guard.tunnel_only()).await {
                 Ok(_) => {}
                 Err(DaemonError::Refused { message, .. }) => {
                     tracing::warn!("the daemon refused a plan: {message}");
@@ -891,13 +948,16 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             if self.verify(live.exit_control_plane()).await {
                 tracing::info!(nodes = ?live.nodes(), ?transport, cover, "carries traffic");
                 self.worked = Some(transport);
-                live.entry = Some((plan, cover));
-                return Ok(true);
+                self.blocked.clear(&candidate);
+                live.entry = Some((plan.clone(), cover.clone()));
+                live.resume_pings();
+                return Ok(Reached::Yes);
             }
+            self.blocked.add(&candidate);
             tracing::info!(?transport, cover, "no traffic through this way; next");
         }
         self.daemon.hold(guard).await?;
-        Ok(false)
+        Ok(reached)
     }
 
     /// Tells the UI the chain is up.
@@ -977,12 +1037,12 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                 problem: Problem::new(problem::Kind::Lost, reason.clone()),
             });
             match self.bring_up(live, settings, guard).await {
-                Ok(true) => {
+                Ok(Reached::Yes) => {
                     self.announce(live);
                     failed_checks = 0;
                     check.reset();
                 }
-                Ok(false) => return Exit::Lost(reason),
+                Ok(Reached::No | Reached::OutOfTime) => return Exit::Lost(reason),
                 Err(e) => return Exit::Daemon(e),
             }
         }
@@ -1003,7 +1063,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         self.set(State::Connecting);
         plan.resolver.clone_from(&settings.resolver);
         plan.lan_proxy.clone_from(&settings.lan_proxy);
-        if let Err(e) = self.daemon.connect(&plan, &guard).await {
+        if let Err(e) = self.daemon.connect(&plan, &guard.tunnel_only()).await {
             self.off(State::Failed {
                 problem: Problem::of_daemon(&e),
             })

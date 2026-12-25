@@ -85,6 +85,38 @@ pub struct Candidate {
     pub plan: TunnelPlan,
 }
 
+/// The ways that got nothing through lately, oldest first, whatever the node:
+/// what a network blocks, it blocks to every node.
+#[derive(Debug, Default)]
+pub struct Blocked(Vec<(Kind, String)>);
+
+impl Blocked {
+    fn key(way: &Candidate) -> (Kind, String) {
+        (Kind::from(&way.plan.transport), way.cover.clone())
+    }
+
+    /// Notes that `way` got nothing through.
+    pub fn add(&mut self, way: &Candidate) {
+        self.clear(way);
+        self.0.push(Self::key(way));
+    }
+
+    /// Forgets `way`: it carries traffic.
+    pub fn clear(&mut self, way: &Candidate) {
+        let key = Self::key(way);
+        self.0.retain(|k| *k != key);
+    }
+
+    /// Moves these ways to the end of `ways`, the one that failed longest ago
+    /// first; the rest keep their order.
+    pub fn last(&self, ways: &mut [Candidate]) {
+        ways.sort_by_key(|way| {
+            let key = Self::key(way);
+            self.0.iter().position(|k| *k == key).map(|at| at + 1)
+        });
+    }
+}
+
 /// The flow a node sends when it serves Vision.
 const VISION_FLOW: &str = "xtls-rprx-vision";
 /// Used when the node names a fingerprint the daemon would refuse.
@@ -268,6 +300,25 @@ mod tests {
                 ("ru".to_owned(), Kind::Vision)
             ]
         );
+    }
+
+    #[test]
+    fn ways_that_got_nothing_through_are_tried_last() {
+        let mut blocked = Blocked::default();
+        let ways = || offer().plans(NODE, Choice::Auto, None);
+        for way in &ways()[..3] {
+            blocked.add(way);
+        }
+        let mut next = ways();
+        blocked.last(&mut next);
+        let all = order(&ways());
+        let want: Vec<_> = [3, 4, 0, 1, 2].map(|i| all[i].clone()).into();
+        assert_eq!(order(&next), want, "the untried first, then the oldest");
+
+        blocked.clear(&ways()[0]);
+        let mut next = ways();
+        blocked.last(&mut next);
+        assert_eq!(order(&next)[0], all[0], "it carried traffic since");
     }
 
     #[test]

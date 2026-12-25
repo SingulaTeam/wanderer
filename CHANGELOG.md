@@ -6,6 +6,15 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- "Disconnect" frees the subscription's connection at once, for this device or
+  another. One a device left without a word is free after a minute, and
+  Wanderer waits for it.
+- Every ping of a connection goes through the tunnel, and none is sent while
+  it is down.
+- A way to a node that got nothing through is tried last on the next attempt.
+
 ## [0.8.3] - 2026-12-17
 
 ### Added

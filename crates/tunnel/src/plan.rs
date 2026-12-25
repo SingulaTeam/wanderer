@@ -323,6 +323,17 @@ impl Reality {
 }
 
 impl GuardPolicy {
+    /// The policy while a tunnel is up, or coming up: nothing the app needs
+    /// is reachable outside it. If the tunnel breaks, what was on its way
+    /// through waits rather than leaving this device directly.
+    #[must_use]
+    pub fn tunnel_only(&self) -> Self {
+        Self {
+            allowed: Vec::new(),
+            allow_lan: self.allow_lan,
+        }
+    }
+
     /// Checks the policy is one the guard can enforce.
     ///
     /// # Errors
