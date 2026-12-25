@@ -1,7 +1,7 @@
 //! Starting the core and driving it for the UI.
 //!
-//! At start-up the app resolves the RPC node and every Control Plane while
-//! nothing blocks DNS, reads the chain, and loads the prover. Once a wallet
+//! At start-up the app resolves the RPC node, and the Control Planes whose
+//! addresses it has not kept, while nothing blocks DNS, reads the chain, and loads the prover. Once a wallet
 //! signs in, a supervisor runs for it; its state and traffic are forwarded to
 //! the webview as `core:state` and `core:traffic`.
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use singula::Address;
-use singula::chain::{Chain, GasOp, HttpRpc, Network, Payment, TokenId, front};
+use singula::chain::{Chain, ControlPlane, GasOp, HttpRpc, Network, Payment, TokenId, front};
 use singula::client::store::FileStore;
 use singula::client::{ControlPlaneClient, Singula};
 use tauri::{AppHandle, Emitter as _, Manager as _};
@@ -509,17 +509,49 @@ impl Core {
             .control_planes()
             .await
             .map_err(|e| format!("cannot list Control Planes: {e}"))?;
-        let mut reached = Reach::control_planes(&control_planes).await;
+        let known = cached.map(|c| c.control_planes).unwrap_or_default();
+        let mut reached = Reach::control_planes(&control_planes, &known).await;
         if reached.is_empty() {
-            reached = cached.map(|c| c.control_planes).unwrap_or_default();
+            reached.clone_from(&known);
         }
 
         let store = FileStore::new(self.data.join("singula")).map_err(|e| e.to_string())?;
-        let relay = self.start_relay(&reached).await;
         let client = Singula::new(chain, store);
-        // Every Control Plane at once: each choice waits on a timeout.
+        let (mut relay, answered) = self.reach_all(&client, &control_planes, &reached).await;
+        if !answered && !known.is_empty() {
+            // Perhaps they moved since the addresses were kept.
+            let fresh = Reach::control_planes(&control_planes, &[]).await;
+            if !fresh.is_empty() && fresh != reached {
+                reached = fresh;
+                (relay, _) = self.reach_all(&client, &control_planes, &reached).await;
+            }
+        }
+        *self.relay.lock().await = relay;
+
+        let reach = Reach {
+            rpc: rpc_at,
+            control_planes: reached,
+        };
+        write_json(&self.data.join("reach.json"), &reach);
+        tracing::info!(control_planes = reach.control_planes.len(), "ready");
+        Ok((client, reach))
+    }
+
+    /// Finds the way to every Control Plane in `reached` and has `client` use
+    /// it. Returns the relay to their fronts, and whether any answered.
+    ///
+    /// Done once one has: one is all a connection needs to begin, and a
+    /// silent one would hold the app for its whole timeout. The rest settle
+    /// in the background; the client's clones share them.
+    async fn reach_all(
+        &self,
+        client: &Client,
+        control_planes: &[ControlPlane],
+        reached: &[ControlPlaneReach],
+    ) -> (Option<Relay>, bool) {
+        let relay = self.start_relay(reached).await;
         let mut ways = tokio::task::JoinSet::new();
-        for cp in &control_planes {
+        for cp in control_planes {
             let Some(at) = reached.iter().find(|r| r.star == cp.star) else {
                 continue;
             };
@@ -531,34 +563,30 @@ impl Core {
                     tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
                 })
             });
+            // Its front from the start: for one it was given no way to, the
+            // SDK would ask DNS and go to the endpoint.
+            let first = fronted.as_ref().unwrap_or(&direct).clone();
+            let _ = client.clone().with_control_plane(first);
             ways.spawn(choose_way(direct, fronted));
         }
-        // Ready once one Control Plane is: one is all a connection needs to
-        // begin, and a silent one would hold the app for its whole timeout.
-        // The rest are added as they answer; the client's clones share them.
+        let mut answered = false;
         while let Some(chosen) = ways.join_next().await {
-            if let Ok(chosen) = chosen {
-                let _ = client.clone().with_control_plane(chosen);
+            let Ok((way, answers)) = chosen else { continue };
+            let _ = client.clone().with_control_plane(way);
+            if answers {
+                answered = true;
                 break;
             }
         }
         let rest = client.clone();
         tokio::spawn(async move {
             while let Some(chosen) = ways.join_next().await {
-                if let Ok(chosen) = chosen {
-                    let _ = rest.clone().with_control_plane(chosen);
+                if let Ok((way, _)) = chosen {
+                    let _ = rest.clone().with_control_plane(way);
                 }
             }
         });
-        *self.relay.lock().await = relay;
-
-        let reach = Reach {
-            rpc: rpc_at,
-            control_planes: reached,
-        };
-        write_json(&self.data.join("reach.json"), &reach);
-        tracing::info!(control_planes = reach.control_planes.len(), "ready");
-        Ok((client, reach))
+        (relay, answered)
     }
 
     /// Starts the relay to every Control Plane in `reached` that publishes
@@ -605,8 +633,9 @@ impl Core {
         };
 
         let wallet = WebviewWallet::new(address, self.app.clone(), Arc::clone(&self.signatures));
-        let handle = supervisor::spawn(client, Arc::new(wallet), reach, engine());
+        let handle = supervisor::spawn(client, Arc::new(wallet), reach.clone(), engine());
         self.forward(&handle);
+        self.refresh_addresses(&handle, reach.clone());
 
         // Closed while connected, the app left the guard holding; carry on.
         let held = matches!(
@@ -979,6 +1008,25 @@ impl Core {
         });
     }
 
+    /// Brings the Control Planes' kept addresses up to date for the next
+    /// start, each time the tunnel comes up: through it, so that the local
+    /// network does not see their names.
+    fn refresh_addresses(&self, handle: &Handle, mut reach: Reach) {
+        let mut state = handle.state();
+        let path = self.data.join("reach.json");
+        tauri::async_runtime::spawn(async move {
+            let up = |s: &State| matches!(s, State::Connected { .. });
+            while state.wait_for(up).await.is_ok() {
+                if reach.refresh(|| up(&state.borrow())).await {
+                    write_json(&path, &reach);
+                }
+                if state.wait_for(|s| !up(s)).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     /// Disconnects before the app exits, so the guard is not left holding.
     pub(crate) async fn shut_down(&self) {
         self.signed_out().await;
@@ -988,43 +1036,55 @@ impl Core {
 /// How long a Control Plane has to answer, each way, when choosing one.
 const WAY_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// The way to reach a Control Plane: through its front if it answers there
-/// — where the endpoint is blocked, it is the only way, and it hides that
-/// the app talks to Singula — else directly, else the front all the same,
-/// for when the network comes back.
+/// The way to reach a Control Plane, and whether it answered there: through
+/// its front if it has one that answers, else directly, else the front all
+/// the same, for when the network comes back.
 ///
-/// The front's answer settles it, so the endpoint is not waited for once the
-/// front has answered.
+/// The endpoint is tried only once the front has failed: a connection to it
+/// names the Control Plane to the local network, which the front is there to
+/// hide.
 async fn choose_way(
     direct: ControlPlaneClient,
     fronted: Option<ControlPlaneClient>,
-) -> ControlPlaneClient {
+) -> (ControlPlaneClient, bool) {
+    let star = direct.star();
     let Some(fronted) = fronted else {
-        return direct;
+        let answers = answers(&direct).await;
+        return (direct, answers);
     };
-    let answers = |cp: &ControlPlaneClient| {
-        let cp = cp.clone();
-        async move {
-            matches!(
-                tokio::time::timeout(WAY_TIMEOUT, cp.health()).await,
-                Ok(Ok(h)) if h.healthy
-            )
-        }
-    };
-    let via_front = answers(&fronted);
-    let via_endpoint = answers(&direct);
-    tokio::pin!(via_front, via_endpoint);
-    let (via_front, via_endpoint) = tokio::select! {
-        front = &mut via_front => {
-            if front { (true, None) } else { (false, Some(via_endpoint.await)) }
-        }
-        endpoint = &mut via_endpoint => (via_front.await, Some(endpoint)),
-    };
-    tracing::info!(star = %direct.star(), via_front, ?via_endpoint, "Control Plane reached");
-    if via_front || via_endpoint != Some(true) {
-        fronted
+    let way = front_first(answers(&fronted), answers(&direct)).await;
+    tracing::info!(%star, ?way, "Control Plane tried");
+    match way {
+        Way::Front => (fronted, true),
+        Way::Direct => (direct, true),
+        Way::Neither => (fronted, false),
+    }
+}
+
+/// Whether `cp` answers in time that it is healthy.
+async fn answers(cp: &ControlPlaneClient) -> bool {
+    matches!(
+        tokio::time::timeout(WAY_TIMEOUT, cp.health()).await,
+        Ok(Ok(h)) if h.healthy
+    )
+}
+
+/// Which way to a Control Plane works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Front,
+    Direct,
+    Neither,
+}
+
+/// Tries `front`, and `direct` only if it fails.
+async fn front_first(front: impl Future<Output = bool>, direct: impl Future<Output = bool>) -> Way {
+    if front.await {
+        Way::Front
+    } else if direct.await {
+        Way::Direct
     } else {
-        direct
+        Way::Neither
     }
 }
 
@@ -1085,6 +1145,28 @@ fn write_json(path: &Path, value: &impl Serialize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn goes_to_the_endpoint_only_once_the_front_has_failed() {
+        let tried = std::cell::Cell::new(false);
+        let direct = |answer| {
+            let tried = &tried;
+            async move {
+                tried.set(true);
+                answer
+            }
+        };
+        assert_eq!(front_first(async { true }, direct(true)).await, Way::Front);
+        assert!(!tried.get(), "the endpoint was contacted");
+        assert_eq!(
+            front_first(async { false }, direct(true)).await,
+            Way::Direct
+        );
+        assert_eq!(
+            front_first(async { false }, direct(false)).await,
+            Way::Neither
+        );
+    }
 
     #[test]
     fn counts_the_gas_fee_in_what_a_balance_affords() {

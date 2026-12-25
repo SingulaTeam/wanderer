@@ -1315,6 +1315,7 @@ mod tests {
                 .iter()
                 .map(|(star, last)| ControlPlaneReach {
                     star: StarId(*star),
+                    host: String::new(),
                     at: Resolved {
                         addresses: last
                             .iter()

@@ -14,6 +14,11 @@ All notable changes to Wanderer are recorded here. The format follows
 - Every ping of a connection goes through the tunnel, and none is sent while
   it is down.
 - A way to a node that got nothing through is tried last on the next attempt.
+- A Control Plane with a front is contacted at its own endpoint only when the
+  front does not answer.
+- Control Planes' addresses are kept between runs and refreshed through the
+  tunnel; their names are looked up outside it only when no address is kept
+  or none of the kept ones answers.
 
 ## [0.8.3] - 2026-12-17
 
