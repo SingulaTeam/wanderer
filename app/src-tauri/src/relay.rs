@@ -31,7 +31,7 @@ impl Relay {
                 public_key: public_key.clone(),
             });
         }
-        let config = relay_config(&entries).to_string();
+        let config = relay_config(&entries, cfg!(target_os = "android")).to_string();
         let ports = entries.iter().map(|e| (e.star, e.port)).collect();
         Self::run(&config, ports).await
     }

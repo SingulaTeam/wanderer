@@ -85,6 +85,11 @@ impl Names {
         system(host).await
     }
 
+    /// Whether the resolver answers a query for `host`.
+    pub(crate) async fn answers(&self, host: &str) -> bool {
+        self.over_https(host).await.is_some()
+    }
+
     /// What the resolver says of `host`; `None` if it did not answer, or if
     /// `host` is none of its business: an address, or a name of this machine.
     async fn over_https(&self, host: &str) -> Option<std::io::Result<Vec<Ipv4Addr>>> {

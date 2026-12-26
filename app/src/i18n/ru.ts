@@ -62,6 +62,8 @@ export const ru: Strings = {
 	down: 'Получено',
 	up: 'Отправлено',
 	star: (id) => `Звезда #${id}`,
+	anotherNode: 'Другая нода',
+	anotherRoute: 'Другие ноды',
 
 	location: 'Локация',
 	auto: 'Автоматически',

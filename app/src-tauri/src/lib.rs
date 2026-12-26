@@ -87,6 +87,7 @@ pub fn run() {
             commands::settings,
             commands::save_settings,
             commands::connect,
+            commands::another_node,
             commands::disconnect,
             commands::join,
             commands::share,

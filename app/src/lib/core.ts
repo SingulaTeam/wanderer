@@ -129,6 +129,7 @@ export const core = {
 	settings: () => invoke<Settings>('settings'),
 	saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
 	connect: () => invoke<void>('connect'),
+	anotherNode: () => invoke<void>('another_node'),
 	disconnect: () => invoke<void>('disconnect'),
 	join: (link: string) => invoke<void>('join', { link }),
 	share: () => invoke<SharedLink | null>('share'),

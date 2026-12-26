@@ -60,6 +60,12 @@ pub(crate) async fn connect(core: Shared<'_>) -> Result<(), String> {
     core.connect().await
 }
 
+/// Moves the connection to another node of the same route.
+#[tauri::command]
+pub(crate) async fn another_node(core: Shared<'_>) -> Result<(), String> {
+    core.another_node().await
+}
+
 /// Brings up a connection someone shared, from its link.
 #[tauri::command]
 pub(crate) async fn join(core: Shared<'_>, link: String) -> Result<(), Problem> {

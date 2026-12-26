@@ -24,7 +24,7 @@ fn xray_accepts_the_relay() {
         front: "203.0.113.8:443".parse().unwrap(),
         public_key: "DbxXuk87LHpLVR_Nj7YANVZcg9VqeUiPFDm8KajFRww".into(),
     });
-    let json = relay_config(&entries).to_string();
+    let json = relay_config(&entries, true).to_string();
     let mut child = Command::new(&xray)
         .args(["run", "-test", "-format", "json", "-c", "stdin:"])
         .stdin(Stdio::piped())

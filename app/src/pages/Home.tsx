@@ -184,6 +184,11 @@ export default function Home({
 	// countries asked for.
 	const route: (string | null)[] =
 		s === 'connected' ? state.nodes.map((n) => locations?.nodes[String(n)] ?? null) : (settings?.route ?? [null]);
+	// Whether the route asked for could run through a node it does not now.
+	const using = s === 'connected' ? state.nodes : [];
+	const others = Object.entries(locations?.nodes ?? {}).some(
+		([id, code]) => !using.includes(Number(id)) && settings?.route.some((c) => c === null || c === code),
+	);
 	const exitCountry = s === 'connected' ? route[route.length - 1] : null;
 	const until = sub.active?.expires_at
 		? new Date(sub.active.expires_at * 1000).toLocaleDateString(locale, { day: 'numeric', month: 'short' })
@@ -338,6 +343,7 @@ export default function Home({
 						route={route}
 						star={s === 'connected' && state.nodes.length === 1 ? state.nodes[0] : null}
 						count={locations?.countries.length ?? null}
+						onAnother={s === 'connected' && others ? () => core.anotherNode().catch(console.error) : null}
 						onOpen={() => {
 							loadLocations();
 							setSheet('route');
@@ -469,6 +475,7 @@ function RouteCard({
 	route,
 	star,
 	count,
+	onAnother,
 	onOpen,
 }: {
 	/** A country for each hop; null for any. */
@@ -476,6 +483,8 @@ function RouteCard({
 	/** The node of a single-hop connection. */
 	star: number | null;
 	count: number | null;
+	/** Moves to another node of the same route; null when there is none. */
+	onAnother: (() => void) | null;
 	onOpen: () => void;
 }) {
 	const { t, country } = useI18n();
@@ -491,11 +500,11 @@ function RouteCard({
 				: count !== null
 					? `${t.autoDetail} · ${t.countriesCount(count)}`
 					: t.autoDetail;
-	return (
+	const card = (
 		<button
 			type="button"
 			onClick={onOpen}
-			className="flex min-h-[68px] w-full items-center gap-3.5 rounded-[20px] border border-line bg-card px-4 py-3 text-left hover:border-white/20"
+			className="flex min-h-[68px] w-full min-w-0 flex-1 items-center gap-3.5 rounded-[20px] border border-line bg-card px-4 py-3 text-left hover:border-white/20"
 		>
 			<span className="flex shrink-0">
 				{route.map((c, i) => (
@@ -521,6 +530,22 @@ function RouteCard({
 				<path d="m9 6 6 6-6 6" />
 			</svg>
 		</button>
+	);
+	if (!onAnother) return card;
+	return (
+		<div className="flex w-full items-stretch gap-2">
+			{card}
+			<button
+				type="button"
+				onClick={onAnother}
+				className="flex w-[76px] shrink-0 flex-col items-center justify-center gap-1 rounded-[20px] border border-line bg-card px-1 text-center text-[11px] leading-tight text-muted hover:border-white/20 hover:text-fg"
+			>
+				<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+					<path d="M4 8h14l-4-4M20 16H6l4 4" />
+				</svg>
+				{single ? t.anotherNode : t.anotherRoute}
+			</button>
+		</div>
 	);
 }
 

@@ -22,6 +22,8 @@ use tokio::sync::{Mutex, watch};
 #[cfg(desktop)]
 use wanderer_core::daemon::Daemon;
 use wanderer_core::engine::Engine as _;
+use wanderer_core::failures::Failures;
+use wanderer_core::load::Load;
 use wanderer_core::names::Names;
 use wanderer_core::problem::{Kind, Problem};
 use wanderer_core::reach::{ControlPlaneReach, Reach, Resolved};
@@ -568,7 +570,7 @@ impl Core {
         // one part the person must install.
         engine().status().await.map_err(|e| e.to_string())?;
 
-        let url = std::env::var("WANDERER_RPC_URL").unwrap_or_else(|_| DEFAULT_RPC.to_owned());
+        let url = rpc_url();
         let parsed = tauri::Url::parse(&url).map_err(|e| format!("RPC URL: {e}"))?;
         let host = parsed.host_str().unwrap_or_default().to_owned();
         let port = parsed.port_or_known_default().unwrap_or(443);
@@ -720,7 +722,15 @@ impl Core {
         }
 
         let wallet = WebviewWallet::new(address, self.app.clone(), Arc::clone(&self.signatures));
-        let handle = supervisor::spawn(client, Arc::new(wallet), reach.clone(), engine());
+        let directory = client.chain().network().directory;
+        let handle = supervisor::spawn(
+            client,
+            Arc::new(wallet),
+            reach.clone(),
+            engine(),
+            Load::new(&rpc_url(), &reach.rpc, directory),
+            Failures::kept_at(self.data.join("failures.json")),
+        );
         self.forward(&handle);
         self.refresh_addresses(&handle, reach.clone());
 
@@ -752,6 +762,15 @@ impl Core {
         let session = self.session.lock().await;
         let (_, handle) = session.as_ref().ok_or("sign in first")?;
         handle.connect(settings).await;
+        Ok(())
+    }
+
+    /// Moves to another node of the same route, if there is one.
+    pub(crate) async fn another_node(&self) -> Result<(), String> {
+        let settings = self.supervisor_settings().await;
+        let session = self.session.lock().await;
+        let (_, handle) = session.as_ref().ok_or("sign in first")?;
+        handle.another(settings).await;
         Ok(())
     }
 
@@ -1117,6 +1136,11 @@ impl Core {
     pub(crate) async fn shut_down(&self) {
         self.signed_out().await;
     }
+}
+
+/// The RPC node the chain is read through.
+fn rpc_url() -> String {
+    std::env::var("WANDERER_RPC_URL").unwrap_or_else(|_| DEFAULT_RPC.to_owned())
 }
 
 /// How long a Control Plane has to answer, each way, when choosing one.

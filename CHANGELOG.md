@@ -22,9 +22,18 @@ Needs Control Planes and nodes updated since 2026-12-26.
   to the network. It asks GitHub at start-up and once a day; "Update" opens
   the website's downloads. It installs nothing by itself, and never stops you
   from connecting.
+- "Another node" on the connected screen moves to a different node of the same
+  route. It shows when there is one.
 
 ### Changed
 
+- A connection counts as working only once about 64 KB has come through it, not
+  just a short answer. A network that lets a connection start and then freezes
+  it is noticed, and Wanderer moves on. While connected this is checked again
+  when much is sent and little comes back.
+- A node that carried no traffic is tried last for 6 hours, on the network it
+  failed on, also after disconnecting or restarting the app. With no other
+  node, it is still taken.
 - "Disconnect" frees the subscription's connection at once, for this device or
   another. One a device left without a word is free after a minute, and
   Wanderer waits for it.

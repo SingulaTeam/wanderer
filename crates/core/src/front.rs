@@ -29,9 +29,16 @@ pub struct Entry {
     pub public_key: String,
 }
 
-/// The relay's Xray configuration: each entry forwards to its front.
+/// The socket mark that names the relay's connections where one process runs
+/// the tunnel's Xray too, on Android: only the tunnel's go around the VPN, and
+/// a front may be at the node's own address. `android/xray` knows it by the
+/// same number and sets it on no socket.
+const RELAY_MARK: u32 = 0x57;
+
+/// The relay's Xray configuration: each entry forwards to its front. `beside`
+/// says whether it runs in one process with the tunnel's.
 #[must_use]
-pub fn relay_config(entries: &[Entry]) -> Value {
+pub fn relay_config(entries: &[Entry], beside: bool) -> Value {
     let inbounds: Vec<Value> = entries
         .iter()
         .map(|e| {
@@ -49,7 +56,7 @@ pub fn relay_config(entries: &[Entry]) -> Value {
     let outbounds: Vec<Value> = entries
         .iter()
         .map(|e| {
-            json!({
+            let mut outbound = json!({
                 "tag": format!("front-{}", e.star),
                 "protocol": "vless",
                 "settings": {
@@ -69,7 +76,11 @@ pub fn relay_config(entries: &[Entry]) -> Value {
                         "shortId": front::SHORT_ID,
                     },
                 },
-            })
+            });
+            if beside {
+                outbound["streamSettings"]["sockopt"] = json!({ "mark": RELAY_MARK });
+            }
+            outbound
         })
         .collect();
     let rules: Vec<Value> = entries
@@ -106,7 +117,7 @@ mod tests {
 
     #[test]
     fn each_entry_goes_to_its_own_front() {
-        let c = relay_config(&[entry(8, 40001), entry(9, 40002)]);
+        let c = relay_config(&[entry(8, 40001), entry(9, 40002)], false);
         assert_eq!(c["inbounds"][1]["port"], 40002);
         assert_eq!(c["inbounds"][1]["listen"], "127.0.0.1");
         assert_eq!(c["routing"]["rules"][1]["inboundTag"][0], "entry-9");
@@ -118,5 +129,13 @@ mod tests {
         assert_eq!(reality["serverName"], front::SERVER_NAME);
         assert_eq!(reality["shortId"], front::SHORT_ID);
         assert_eq!(c["log"]["access"], "none");
+        assert!(out["streamSettings"]["sockopt"].is_null());
+    }
+
+    #[test]
+    fn a_relay_beside_the_tunnel_names_its_connections() {
+        let c = relay_config(&[entry(8, 40001)], true);
+        let sockopt = &c["outbounds"][0]["streamSettings"]["sockopt"];
+        assert_eq!(sockopt["mark"], RELAY_MARK);
     }
 }

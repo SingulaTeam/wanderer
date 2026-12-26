@@ -12,7 +12,7 @@
 //! with one operator are one hop to that operator. Only the client can check
 //! this — it is the one party that sees every hop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -80,28 +80,62 @@ pub struct Gap {
     pub only_same_operator: bool,
 }
 
-/// The nodes for `wanted`, the least loaded that fit. Stars in `avoid` failed
-/// lately — a node that did not carry traffic, or a Control Plane that did
-/// not admit or stopped acknowledging — and a node they name or hold is
-/// taken only when nothing else fits.
+/// Stars to go around: a node that did not carry traffic, or a Control Plane
+/// that did not admit or stopped acknowledging. The latest is last.
+#[derive(Debug, Clone, Default)]
+pub struct Avoid(Vec<StarId>);
+
+impl Avoid {
+    /// Adds `star` as the latest.
+    pub fn add(&mut self, star: StarId) {
+        self.0.retain(|s| *s != star);
+        self.0.push(star);
+    }
+
+    /// The stars, the latest last.
+    pub fn iter(&self) -> impl Iterator<Item = StarId> {
+        self.0.iter().copied()
+    }
+
+    /// How late `o` should be taken: 0 if it is not to be avoided, else more
+    /// the later its node or its Control Plane failed.
+    fn rank(&self, o: &Offered) -> usize {
+        let failed = |star| {
+            self.0
+                .iter()
+                .position(|s| *s == star)
+                .map_or(0, |at| at + 1)
+        };
+        failed(o.node).max(failed(o.cp))
+    }
+}
+
+impl Extend<StarId> for Avoid {
+    fn extend<I: IntoIterator<Item = StarId>>(&mut self, stars: I) {
+        stars.into_iter().for_each(|star| self.add(star));
+    }
+}
+
+impl FromIterator<StarId> for Avoid {
+    fn from_iter<I: IntoIterator<Item = StarId>>(stars: I) -> Self {
+        let mut avoid = Self::default();
+        avoid.extend(stars);
+        avoid
+    }
+}
+
+/// The nodes for `wanted`, the least loaded that fit. A node that `avoid`
+/// names, or whose Control Plane it names, is taken only when nothing else
+/// fits, and the one that failed longest ago first.
 ///
 /// # Errors
 ///
 /// Returns the [`Gap`] that stopped it.
-pub fn choose<H: std::hash::BuildHasher>(
-    wanted: &Wanted,
-    offered: &[Offered],
-    avoid: &HashSet<StarId, H>,
-) -> Result<Vec<Pick>, Gap> {
+pub fn choose(wanted: &Wanted, offered: &[Offered], avoid: &Avoid) -> Result<Vec<Pick>, Gap> {
     let mut order: Vec<&Offered> = offered.iter().collect();
     // Shuffled first, so nodes that rank the same take turns.
     order.shuffle(&mut rand::rng());
-    order.sort_by(|a, b| {
-        let failed = |o: &Offered| avoid.contains(&o.node) || avoid.contains(&o.cp);
-        failed(a)
-            .cmp(&failed(b))
-            .then(rank(a.load).cmp(&rank(b.load)))
-    });
+    order.sort_by_key(|o| (avoid.rank(o), rank(o.load)));
 
     let mut route = Vec::new();
     let mut deepest = 0;
@@ -304,7 +338,7 @@ mod tests {
         let route = choose(
             &wanted(&[Some("DE"), Some("NL")], false),
             &offered,
-            &HashSet::new(),
+            &Avoid::default(),
         );
         // 21 is less loaded, but shares operator 2 with the only Dutch node.
         assert_eq!(nodes(&route.unwrap()), [10, 20]);
@@ -317,16 +351,16 @@ mod tests {
             offered(1, 9, 10, 1, "DE", 0.0),
             offered(2, 9, 20, 2, "NL", 0.0),
         ];
-        let gap = choose(&wanted(&[None, None], false), &offered, &HashSet::new()).unwrap_err();
+        let gap = choose(&wanted(&[None, None], false), &offered, &Avoid::default()).unwrap_err();
         assert_eq!(gap.hop, 2);
         assert!(gap.only_same_operator);
-        assert!(choose(&wanted(&[None, None], true), &offered, &HashSet::new()).is_ok());
+        assert!(choose(&wanted(&[None, None], true), &offered, &Avoid::default()).is_ok());
     }
 
     #[test]
     fn never_the_same_node_twice() {
         let offered = [offered(1, 1, 10, 1, "DE", 0.0)];
-        let gap = choose(&wanted(&[None, None], true), &offered, &HashSet::new()).unwrap_err();
+        let gap = choose(&wanted(&[None, None], true), &offered, &Avoid::default()).unwrap_err();
         assert_eq!(gap.hop, 2);
     }
 
@@ -339,7 +373,7 @@ mod tests {
         let gap = choose(
             &wanted(&[Some("DE"), None, Some("JP")], false),
             &offered,
-            &HashSet::new(),
+            &Avoid::default(),
         )
         .unwrap_err();
         assert_eq!(gap.hop, 3);
@@ -358,7 +392,7 @@ mod tests {
         let route = choose(
             &wanted(&[Some("DE"), Some("NL")], false),
             &offered,
-            &HashSet::new(),
+            &Avoid::default(),
         );
         assert_eq!(nodes(&route.unwrap()), [10, 20]);
     }
@@ -369,11 +403,12 @@ mod tests {
             offered(1, 1, 10, 1, "DE", 0.0),
             offered(2, 2, 20, 2, "DE", 0.9),
         ];
-        let avoid = HashSet::from([StarId(10)]);
+        let avoid = Avoid::from_iter([StarId(10)]);
         let route = choose(&wanted(&[None], false), &offered, &avoid).unwrap();
         assert_eq!(nodes(&route), [20]);
-        let avoid = HashSet::from([StarId(10), StarId(20)]);
-        assert!(choose(&wanted(&[None], false), &offered, &avoid).is_ok());
+        let avoid = Avoid::from_iter([StarId(10), StarId(20)]);
+        let route = choose(&wanted(&[None], false), &offered, &avoid).unwrap();
+        assert_eq!(nodes(&route), [10], "the one that failed longest ago");
     }
 
     #[test]
@@ -383,7 +418,7 @@ mod tests {
             offered(1, 1, 10, 1, "DE", 0.0),
             offered(2, 2, 20, 2, "DE", 0.9),
         ];
-        let avoid = HashSet::from([StarId(1)]);
+        let avoid = Avoid::from_iter([StarId(1)]);
         let route = choose(&wanted(&[None], false), &offered, &avoid).unwrap();
         assert_eq!(nodes(&route), [20]);
     }

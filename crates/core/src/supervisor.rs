@@ -62,12 +62,18 @@
 //! it does.
 //!
 //! "Carries traffic" is checked, not assumed: once Xray is up, the Control
-//! Plane is asked for its health through the tunnel. That answer has crossed
-//! the node, so the tunnel works end to end; and while connected, it is asked
-//! again every so often, since a node can stop forwarding without closing
-//! anything.
+//! Plane is asked for its health through the tunnel, and the RPC node for
+//! more than a frozen connection lets through (see [`load`](crate::load)).
+//! Both answers have crossed the node, so the tunnel works end to end. While
+//! connected, the first is asked again every so often, since a node can stop
+//! forwarding without closing anything; the second only when much is sent and
+//! little comes back, since it costs traffic.
+//!
+//! A node that carries nothing is remembered for some hours, on the network
+//! it was tried from (see [`failures`](crate::failures)), and so is one the
+//! person asked to leave for another ([`Handle::another`]): the next route is
+//! chosen around it.
 
-use std::collections::HashSet;
 use std::future::Future as _;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -84,15 +90,19 @@ use singula::client::{
 };
 use singula::journal::CloseReason;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use wanderer_tunnel::ipc;
 use wanderer_tunnel::{EarlyExit, GuardPolicy, Hop, LanProxy, Resolver, TunnelPlan};
 
 use crate::daemon::DaemonError;
 use crate::engine::Engine;
+use crate::failures::{self, Failures};
+use crate::load::{self, Load};
+use crate::names::Names;
 use crate::problem::{self, Notice, Problem};
 use crate::reach::Reach;
-use crate::route::{self, Owners, Pick, Wanted};
+use crate::route::{self, Avoid, Owners, Pick, Wanted};
 use crate::share;
 use crate::transport::{Blocked, Candidate, Choice, Kind, Offer};
 
@@ -104,6 +114,17 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 const CHECK_EVERY: Duration = Duration::from_secs(20);
 /// Failed end-to-end checks in a row that count as a lost tunnel.
 const CHECKS_TO_LOSE: u32 = 2;
+/// Less than this sent between two checks is the app's own and what a device
+/// says when nobody uses it.
+const SENT_TO_DOUBT: u64 = 8 << 10;
+/// As much as this received between two checks is a tunnel that works.
+const RECEIVED_TO_TRUST: u64 = 1 << 20;
+/// How soon a load is asked for again, at first; twice as long each time it
+/// gets through, up to the last.
+const LOAD_AGAIN: Duration = Duration::from_secs(2 * 60);
+const LOAD_AGAIN_MOST: Duration = Duration::from_secs(16 * 60);
+/// The most Control Planes asked whether a shared chain works.
+const ASKED_AT_ONCE: usize = 3;
 /// Failed pings in a row that call for an end-to-end check now.
 const PINGS_TO_CHECK: u32 = 2;
 /// How long the ways to a node are tried on one session: the network closes
@@ -206,6 +227,8 @@ pub struct Noticed {
 
 enum Command {
     Connect(Settings),
+    /// Connect through other nodes than now.
+    Another(Settings),
     /// Bring up a chain another device shared.
     Join(Box<TunnelPlan>, Settings),
     Disconnect,
@@ -253,6 +276,11 @@ impl Handle {
     /// Connects with `settings`, or reconnects with them if connected.
     pub async fn connect(&self, settings: Settings) {
         let _ = self.commands.send(Command::Connect(settings)).await;
+    }
+
+    /// Connects with `settings` through other nodes than now, if any fit.
+    pub async fn another(&self, settings: Settings) {
+        let _ = self.commands.send(Command::Another(settings)).await;
     }
 
     /// Brings up the chain a shared link names, with `settings`' DNS and
@@ -309,12 +337,15 @@ impl Handle {
 }
 
 /// Starts the supervisor; it runs until every [`Handle`] is dropped, and
-/// disconnects then.
+/// disconnects then. Tunnels are tried with `load`, if there is one to ask
+/// for, and routes chosen around `failures`.
 pub fn spawn<S, W, E>(
     singula: Singula<HttpRpc, S>,
     wallet: Arc<W>,
     reach: Reach,
     daemon: E,
+    load: Option<Load>,
+    failures: Failures,
 ) -> Handle
 where
     S: Store + 'static,
@@ -336,6 +367,9 @@ where
         shared: shared_tx,
         worked: None,
         blocked: Blocked::default(),
+        load,
+        failures,
+        network: String::new(),
         owners: Owners::default(),
         notice: None,
         ends: ends.clone(),
@@ -365,6 +399,12 @@ struct Supervisor<S, W, E> {
     worked: Option<Kind>,
     /// The ways that got nothing through lately.
     blocked: Blocked,
+    /// What a tunnel is tried with.
+    load: Option<Load>,
+    /// The nodes that did not work lately.
+    failures: Failures,
+    /// The network this device was on when it last chose a route.
+    network: String,
     /// Stars' owners, for routes.
     owners: Owners,
     /// What to show once connected again.
@@ -510,7 +550,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let mut next = commands.recv().await;
         while let Some(command) = next.take() {
             next = match command {
-                Command::Connect(settings) => self.session(settings, &mut commands).await,
+                Command::Connect(settings) | Command::Another(settings) => {
+                    self.session(settings, &mut commands).await
+                }
                 Command::Join(plan, settings) => self.join(*plan, &settings, &mut commands).await,
                 Command::Disconnect => {
                     self.off(State::Disconnected).await;
@@ -538,7 +580,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             return commands.recv().await;
         }
 
-        let mut avoid = HashSet::new();
+        let mut avoid = Avoid::default();
         let mut attempt = 0;
         let mut connected_before = false;
         // Since when every slot has been in use by other devices.
@@ -654,7 +696,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
 
     /// Notes why a live session ended without the person's say: what to tell
     /// them once connected again, and what the next attempt goes around.
-    fn ended(&mut self, ended: &Exit, avoid: &mut HashSet<StarId>) {
+    fn ended(&mut self, ended: &Exit, avoid: &mut Avoid) {
         let problem = match ended {
             Exit::Closed(reason) => {
                 tracing::warn!("the network closed a session: {reason}");
@@ -669,7 +711,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             // person sees only a reconnect.
             Exit::Unacknowledged(cp) => {
                 tracing::warn!(%cp, "the Control Plane stopped acknowledging");
-                avoid.insert(*cp);
+                avoid.add(*cp);
                 Problem::new(
                     problem::Kind::Rerouting,
                     format!("Control Plane {cp} stopped acknowledging"),
@@ -706,6 +748,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     /// session ends — the person gets their network back at once — and its
     /// Control Plane hears of it in the background.
     async fn leave(&mut self, mut live: Live, command: Option<&Command>, guard: &GuardPolicy) {
+        if matches!(command, Some(Command::Another(_))) {
+            self.failed(&live.nodes());
+        }
         if matches!(command, Some(Command::Disconnect) | None) {
             live.end_onward(true).await;
             live.pause_pings();
@@ -716,6 +761,12 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
     }
 
+    /// Has the next routes on this network go around `nodes`.
+    fn failed(&mut self, nodes: &[StarId]) {
+        self.failures
+            .add(&self.network, nodes, singula::UnixTime::now());
+    }
+
     /// Chooses the route and opens it. Choosing asks the Control Planes for
     /// nothing yet, so a command that arrives meanwhile cuts it short and
     /// comes back as `Err`.
@@ -723,12 +774,21 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         &mut self,
         settings: &Settings,
         guard: &GuardPolicy,
-        avoid: &HashSet<StarId>,
+        avoid: &Avoid,
         commands: &mut mpsc::Receiver<Command>,
     ) -> Result<Result<Live, Refusal>, Box<Option<Command>>> {
+        // The tunnel is down here, so this is the network under it.
+        if let Some(network) = failures::network() {
+            self.network = network;
+        }
+        let mut around: Avoid = self
+            .failures
+            .on(&self.network, singula::UnixTime::now())
+            .collect();
+        around.extend(avoid.iter());
         let route = tokio::select! {
             command = commands.recv() => return Err(Box::new(command)),
-            route = self.route(settings, avoid) => route,
+            route = self.route(settings, &around) => route,
         };
         Ok(match route {
             Ok(route) => self.open(route, settings, guard).await,
@@ -776,14 +836,17 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             entry: None,
         };
         match self.bring_up(&mut live, settings, guard).await {
-            Ok(Reached::Yes) => {}
+            Ok(Reached::Yes) => self.failures.clear(&self.network, node),
             Ok(Reached::No) => {
                 self.end_entry(live);
+                self.failed(&[node]);
                 return Err(silent(node));
             }
-            // The node may be fine: the ways left are tried first next time.
+            // The node may be fine, and the ways left are tried first next
+            // time; but on another node, if there is one.
             Ok(Reached::OutOfTime) => {
                 self.end_entry(live);
+                self.failed(&[node]);
                 return Err(Refusal::Transient {
                     problem: Problem::new(
                         problem::Kind::Node,
@@ -814,11 +877,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     /// and its Control Plane are chosen together, from every Control Plane's
     /// list. Asking one Control Plane for a country fails whenever the
     /// country's nodes are connected to another.
-    async fn route(
-        &self,
-        settings: &Settings,
-        avoid: &HashSet<StarId>,
-    ) -> Result<Vec<Pick>, Refusal> {
+    async fn route(&self, settings: &Settings, avoid: &Avoid) -> Result<Vec<Pick>, Refusal> {
         // Each hop holds one of the subscription's slots.
         if settings.route.len() > self.slots().await {
             return Err(Refusal::Lasting(Problem::new(
@@ -890,7 +949,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         if let Err(e) = self.daemon.connect(&plan, &guard.tunnel_only()).await {
             return Err(Refusal::Lasting(Problem::of_daemon(&e)));
         }
-        if self.verify(live.exit_control_plane()).await {
+        if self
+            .carries(&[live.exit_control_plane()], &settings.resolver)
+            .await
+        {
             tracing::info!(node = %pick.node, hops = live.connections.len(), "hop added");
             Ok(())
         } else {
@@ -928,7 +990,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                 Err(e) => return Err(e),
             }
             let transport = Kind::from(&plan.transport);
-            if self.verify(live.exit_control_plane()).await {
+            if self
+                .carries(&[live.exit_control_plane()], &settings.resolver)
+                .await
+            {
                 tracing::info!(nodes = ?live.nodes(), ?transport, cover, "carries traffic");
                 self.worked = Some(transport);
                 self.blocked.clear(&candidate);
@@ -973,8 +1038,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         check.reset(); // just verified
         let mut failed_checks = 0;
+        let mut doubt = Doubt::new(*self.traffic.borrow());
 
         loop {
+            let mut frozen = false;
             let lost = tokio::select! {
                 command = commands.recv() => return Exit::Command(command),
                 event = next_event(&mut live.connections) => match event {
@@ -984,7 +1051,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     }
                     None | Some(Event::Ended(_)) => return Exit::Lost("a session ended".into()),
                     Some(Event::PingFailed { in_a_row, .. }) if in_a_row >= PINGS_TO_CHECK => {
-                        (!self.verify(live.exit_control_plane()).await)
+                        (!self.answers(&[live.exit_control_plane()]).await)
                             .then(|| "pings stopped getting through".to_owned())
                     }
                     Some(event) => {
@@ -1001,9 +1068,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     Err(e) => return Exit::Daemon(e),
                 },
                 _ = check.tick() => {
-                    if self.verify(live.exit_control_plane()).await {
+                    if self.answers(&[live.exit_control_plane()]).await {
                         failed_checks = 0;
-                        None
+                        frozen = self.frozen(&mut doubt).await;
+                        frozen.then(|| "connections through the tunnel freeze".to_owned())
                     } else {
                         failed_checks += 1;
                         (failed_checks >= CHECKS_TO_LOSE)
@@ -1024,8 +1092,16 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     self.announce(live);
                     failed_checks = 0;
                     check.reset();
+                    doubt = Doubt::new(*self.traffic.borrow());
                 }
-                Ok(Reached::No | Reached::OutOfTime) => return Exit::Lost(reason),
+                Ok(Reached::No | Reached::OutOfTime) => {
+                    // A network that merely went away is no fault of the
+                    // node; one that freezes its connections will again.
+                    if frozen {
+                        self.failed(&live.nodes());
+                    }
+                    return Exit::Lost(reason);
+                }
                 Err(e) => return Exit::Daemon(e),
             }
         }
@@ -1053,7 +1129,8 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .await;
             return commands.recv().await;
         }
-        if !self.verify_any().await {
+        let cps = self.reach.stars();
+        if !self.carries(&cps, &settings.resolver).await {
             return self
                 .shared_ended("the shared connection carries no traffic", commands)
                 .await;
@@ -1075,6 +1152,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         check.reset();
         let mut failed_checks = 0;
+        let mut doubt = Doubt::new(*self.traffic.borrow());
         let lost = loop {
             tokio::select! {
                 command = commands.recv() => {
@@ -1092,8 +1170,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     }
                 },
                 _ = check.tick() => {
-                    if self.verify_any().await {
+                    if self.answers(&cps).await {
                         failed_checks = 0;
+                        if self.frozen(&mut doubt).await {
+                            break "connections through it freeze".to_owned();
+                        }
                     } else {
                         failed_checks += 1;
                         if failed_checks >= CHECKS_TO_LOSE {
@@ -1121,17 +1202,6 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         commands.recv().await
     }
 
-    /// Whether any Control Plane answers through the tunnel: the chain is
-    /// someone else's, so which one serves its last hop is not known here.
-    async fn verify_any(&self) -> bool {
-        for cp in self.reach.stars().into_iter().take(3) {
-            if self.verify(cp).await {
-                return true;
-            }
-        }
-        false
-    }
-
     /// How many slots the subscription has: how many sessions it can hold at
     /// once. Without an answer, as many as a route can have, and the Control
     /// Planes decide.
@@ -1142,24 +1212,79 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .unwrap_or(usize::MAX)
     }
 
-    /// Whether the Control Plane answers through the tunnel.
     fn clock(&self) -> Clock {
         self.singula.chain().deployment().clock
     }
 
-    async fn verify(&self, cp: StarId) -> bool {
-        let Ok(client) = self.singula.control_plane(cp).await else {
-            return false;
-        };
-        // A connection to it opened before the tunnel came up dies when the
-        // routes move under it; the second attempt opens a fresh one.
-        for _ in 0..2 {
-            let answer = tokio::time::timeout(VERIFY_TIMEOUT, client.health()).await;
-            if matches!(answer, Ok(Ok(h)) if h.healthy) {
+    /// Whether the tunnel that has just come up carries traffic: one of `cps`
+    /// answers through it, and a load gets through.
+    async fn carries(&self, cps: &[StarId], resolver: &Resolver) -> bool {
+        let (answered, crossed) = tokio::join!(self.answers(cps), self.crosses(resolver));
+        // A connection to a Control Plane opened before the tunnel came up
+        // dies when the routes move under it; the second attempt opens a
+        // fresh one.
+        crossed && (answered || self.answers(cps).await)
+    }
+
+    /// Whether one of `cps` says through the tunnel that it is healthy. Of a
+    /// shared chain, which one serves the last hop is not known: a few are
+    /// asked.
+    async fn answers(&self, cps: &[StarId]) -> bool {
+        let mut asked = JoinSet::new();
+        for &cp in cps.iter().take(ASKED_AT_ONCE) {
+            let singula = self.singula.clone();
+            asked.spawn(async move {
+                let Ok(client) = singula.control_plane(cp).await else {
+                    return false;
+                };
+                let answer = tokio::time::timeout(VERIFY_TIMEOUT, client.health()).await;
+                matches!(answer, Ok(Ok(h)) if h.healthy)
+            });
+        }
+        while let Some(answer) = asked.join_next().await {
+            if matches!(answer, Ok(true)) {
                 return true;
             }
         }
         false
+    }
+
+    /// Whether a new connection through the tunnel carries a load. When the
+    /// RPC node sends none, that may be its own fault: the tunnel then passes
+    /// if anyone else, the DNS resolver, answers over a new connection.
+    async fn crosses(&self, resolver: &Resolver) -> bool {
+        let Some(load) = &self.load else { return true };
+        match self.ask(load).await {
+            load::Outcome::Through => true,
+            load::Outcome::Frozen => false,
+            load::Outcome::Short => {
+                tracing::warn!("the RPC node sent too little to try the tunnel with");
+                true
+            }
+            load::Outcome::Silent => {
+                let answered = Names::new(resolver).answers(load.host()).await;
+                tracing::warn!(resolver = answered, "no answer from the RPC node");
+                answered
+            }
+        }
+    }
+
+    /// Whether the tunnel, up for a while, has begun to freeze connections.
+    /// Asked only when `doubt` calls for it.
+    async fn frozen(&self, doubt: &mut Doubt) -> bool {
+        let due = doubt.due(*self.traffic.borrow(), tokio::time::Instant::now());
+        let (true, Some(load)) = (due, &self.load) else {
+            return false;
+        };
+        self.ask(load).await == load::Outcome::Frozen
+    }
+
+    /// Asks for `load`, twice if it freezes: once may be a poor network.
+    async fn ask(&self, load: &Load) -> load::Outcome {
+        match load.ask().await {
+            load::Outcome::Frozen => load.ask().await,
+            outcome => outcome,
+        }
     }
 
     fn count(&self, traffic: ipc::Traffic) {
@@ -1185,6 +1310,42 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
         self.state
             .send_if_modified(|current| replace(current, state));
+    }
+}
+
+/// When a running tunnel is worth asking for a load again: much was sent
+/// since the last check and little came back, and the last load was a while
+/// ago.
+struct Doubt {
+    /// The traffic at the last check.
+    seen: Traffic,
+    next: tokio::time::Instant,
+    again: Duration,
+}
+
+impl Doubt {
+    /// For a tunnel a load has just got through.
+    fn new(seen: Traffic) -> Self {
+        Self {
+            seen,
+            next: tokio::time::Instant::now() + LOAD_AGAIN,
+            again: LOAD_AGAIN,
+        }
+    }
+
+    /// Whether to ask at `now`, with `traffic` so far. The next time is then
+    /// later: it is told only of loads that got through, since the tunnel
+    /// does not outlive one that did not.
+    fn due(&mut self, traffic: Traffic, now: tokio::time::Instant) -> bool {
+        let sent = traffic.up.saturating_sub(self.seen.up);
+        let received = traffic.down.saturating_sub(self.seen.down);
+        self.seen = traffic;
+        let due = now >= self.next && sent >= SENT_TO_DOUBT && received < RECEIVED_TO_TRUST;
+        if due {
+            self.again = (self.again * 2).min(LOAD_AGAIN_MOST);
+            self.next = now + self.again;
+        }
+        due
     }
 }
 
@@ -1329,6 +1490,26 @@ mod tests {
             problem: Problem::new(problem::Kind::Offline, "x"),
         };
         assert!(!replace(&mut failed, State::Disconnecting));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_load_is_asked_for_only_when_much_is_sent_and_little_comes_back() {
+        const KB: u64 = 1 << 10;
+        let start = tokio::time::Instant::now();
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut traffic = Traffic { up: 0, down: 0 };
+        let mut doubt = Doubt::new(traffic);
+        let mut then = |up: u64, down: u64, minutes: u64| {
+            traffic.up += up;
+            traffic.down += down;
+            doubt.due(traffic, at(minutes))
+        };
+        assert!(!then(50 * KB, 90 * KB, 1), "a load has just got through");
+        assert!(!then(KB, KB, 3), "nobody uses the device");
+        assert!(!then(50 * KB, 5000 * KB, 4), "traffic flows");
+        assert!(then(50 * KB, 90 * KB, 5));
+        assert!(!then(50 * KB, 90 * KB, 8), "it got through: later");
+        assert!(then(50 * KB, 90 * KB, 9));
     }
 
     #[test]

@@ -54,6 +54,8 @@ export const en = {
 	down: 'Down',
 	up: 'Up',
 	star: (id: number) => `Star #${id}`,
+	anotherNode: 'Another node',
+	anotherRoute: 'Other nodes',
 
 	// Where to connect.
 	location: 'Location',
