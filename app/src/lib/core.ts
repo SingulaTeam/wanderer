@@ -117,9 +117,14 @@ export type Readiness =
 	| { ready: 'yes' }
 	| { ready: 'no'; reason: string };
 
+/** A newer version; `required` when this one may no longer connect. */
+export type Update = { version: string; required: boolean };
+
 export const core = {
 	readiness: () => invoke<Readiness>('readiness'),
 	retry: () => invoke<void>('retry'),
+	update: () => invoke<Update | null>('update'),
+	openDownloads: () => invoke<void>('open_downloads'),
 	state: () => invoke<State>('state'),
 	settings: () => invoke<Settings>('settings'),
 	saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
@@ -152,4 +157,8 @@ export function onTraffic(f: (t: Traffic) => void): Promise<UnlistenFn> {
 
 export function onReadiness(f: (r: Readiness) => void): Promise<UnlistenFn> {
 	return listen<Readiness>('core:readiness', (e) => f(e.payload));
+}
+
+export function onUpdate(f: (u: Update | null) => void): Promise<UnlistenFn> {
+	return listen<Update | null>('core:update', (e) => f(e.payload));
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tauri::State;
 use wanderer_core::problem::Problem;
 use wanderer_core::supervisor;
+use wanderer_core::updates::Update;
 
 use crate::core::{Account, Core, Locations, Readiness, Settings};
 
@@ -24,6 +25,18 @@ pub(crate) fn readiness(core: Shared<'_>) -> Readiness {
 #[tauri::command]
 pub(crate) fn retry(core: Shared<'_>) {
     core.retry();
+}
+
+/// The newer version to get, if one is known of.
+#[tauri::command]
+pub(crate) fn update(core: Shared<'_>) -> Option<Update> {
+    core.update()
+}
+
+/// Opens the page newer versions are had from.
+#[tauri::command]
+pub(crate) fn open_downloads(core: Shared<'_>) -> Result<(), String> {
+    core.open_downloads()
 }
 
 #[tauri::command]

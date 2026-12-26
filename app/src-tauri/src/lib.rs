@@ -81,6 +81,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::readiness,
             commands::retry,
+            commands::update,
+            commands::open_downloads,
             commands::state,
             commands::settings,
             commands::save_settings,
@@ -109,6 +111,7 @@ pub fn run() {
         .setup(|app| {
             let core = core::Core::new(app.handle().clone());
             core.start();
+            tauri::async_runtime::spawn(Arc::clone(&core).watch_updates());
             app.manage(core);
             oauth::close_popup_on_result(app.handle());
             main_window(app)?;

@@ -17,6 +17,10 @@ Needs Control Planes and nodes updated since 2026-12-26.
   and IPv6 still never leaves outside the tunnel.
 - A start-up screen that says what the app is waiting for. The home screen
   comes once the subscription is known, so nothing can be pressed too early.
+- Wanderer says when a newer version is out, and when its own may no longer
+  connect to the network. It asks GitHub at start-up and once a day; "Update"
+  opens the website's downloads. It installs nothing by itself, and never
+  stops you from connecting.
 
 ### Changed
 

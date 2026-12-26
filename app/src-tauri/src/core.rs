@@ -26,6 +26,7 @@ use wanderer_core::problem::{Kind, Problem};
 use wanderer_core::reach::{ControlPlaneReach, Reach, Resolved};
 use wanderer_core::supervisor::{self, Handle, State};
 use wanderer_core::transport::Choice;
+use wanderer_core::updates::{self, Published, Update};
 use wanderer_tunnel::{LanProxy, Resolver, ipc};
 
 use crate::relay::Relay;
@@ -41,6 +42,14 @@ const DIRECTORY_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// every Control Plane has restarted on the new contracts by then (each
 /// notices within 10 minutes and restarts within 10 more).
 const DIRECTORY_SETTLE: Duration = Duration::from_secs(20 * 60);
+
+/// How often a running app asks for a newer version, and how soon again when
+/// there was no answer.
+const UPDATE_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
+const UPDATE_RETRY: Duration = Duration::from_secs(15 * 60);
+/// The site's downloads: they come through the site itself, so they can be
+/// had where GitHub is blocked.
+const DOWNLOADS: &str = "https://wanderer.singula.network/#download";
 
 /// The settings the person can change.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -372,6 +381,8 @@ pub(crate) struct Core {
     wallet: watch::Sender<Option<Address>>,
     session: Mutex<Option<(Address, Handle)>>,
     settings: Mutex<Settings>,
+    /// What the latest release said, now or on an earlier run.
+    published: watch::Sender<Option<Published>>,
     /// Stars' owners, read once for the locations' survey.
     owners: wanderer_core::route::Owners,
     pub(crate) signatures: Arc<Pending>,
@@ -387,6 +398,7 @@ impl Core {
             .unwrap_or_default()
             .normalized();
         let (readiness, _) = watch::channel(Readiness::Starting);
+        let published = read_json(&data.join("update.json"));
         Arc::new(Self {
             app,
             data,
@@ -396,6 +408,7 @@ impl Core {
             wallet: watch::channel(None).0,
             session: Mutex::new(None),
             settings: Mutex::new(settings),
+            published: watch::channel(published).0,
             owners: wanderer_core::route::Owners::default(),
             signatures: Arc::default(),
         })
@@ -433,6 +446,55 @@ impl Core {
     fn set_readiness(&self, readiness: &Readiness) {
         self.readiness.send_replace(readiness.clone());
         self.app.emit("core:readiness", readiness).ok();
+    }
+
+    /// Asks at once, and then every `UPDATE_CHECK`, whether a newer version
+    /// is out; `core:update` says when there is an answer. While the tunnel
+    /// is up it is asked through the tunnel, as everything is.
+    pub(crate) async fn watch_updates(self: Arc<Self>) {
+        loop {
+            let resolver = self.resolver().await;
+            let next = match updates::published(&resolver).await {
+                Ok(published) => {
+                    write_json(&self.data.join("update.json"), &published);
+                    self.published.send_replace(Some(published));
+                    self.app.emit("core:update", self.update()).ok();
+                    UPDATE_CHECK
+                }
+                Err(e) => {
+                    tracing::info!("cannot tell whether a newer version is out: {e}");
+                    UPDATE_RETRY
+                }
+            };
+            tokio::time::sleep(next).await;
+        }
+    }
+
+    /// The newer version to get, if one is known of.
+    pub(crate) fn update(&self) -> Option<Update> {
+        let running = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+        self.published.borrow().as_ref()?.update_for(&running)
+    }
+
+    /// Opens the page newer versions are had from, in the browser.
+    pub(crate) fn open_downloads(&self) -> Result<(), String> {
+        #[allow(
+            deprecated,
+            reason = "the opener plugin would be one more for one call"
+        )]
+        tauri_plugin_shell::ShellExt::shell(&self.app)
+            .open(DOWNLOADS, None)
+            .map_err(|e| format!("cannot open the browser: {e}"))
+    }
+
+    /// The DNS resolver in the settings, or the default one.
+    async fn resolver(&self) -> Resolver {
+        self.settings()
+            .await
+            .dns
+            .as_deref()
+            .and_then(Resolver::parse)
+            .unwrap_or_default()
     }
 
     /// Reads the contract directory every `DIRECTORY_REFRESH` and, when a
@@ -511,13 +573,7 @@ impl Core {
         let port = parsed.port_or_known_default().unwrap_or(443);
         let cached: Option<Reach> = read_json(&self.data.join("reach.json"));
 
-        let resolver = self.settings().await.dns;
-        let names = Names::new(
-            &resolver
-                .as_deref()
-                .and_then(Resolver::parse)
-                .unwrap_or_default(),
-        );
+        let names = Names::new(&self.resolver().await);
         // Names resolve only while no guard holds; when the app starts under
         // one — it was closed while connected — the last addresses stand in.
         let rpc_at = match Resolved::lookup(&names, &host, port).await {

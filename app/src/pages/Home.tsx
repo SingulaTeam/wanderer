@@ -12,6 +12,7 @@ import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { SubscriptionCard } from '../components/SubscriptionCard';
 import { SubscriptionsSheet } from '../components/SubscriptionsSheet';
 import { PlanSheet } from '../components/PlanSheet';
+import { UpdateBanner, useUpdateHidden } from '../components/UpdateBanner';
 import { SigningFlow } from '../components/SigningFlow';
 import type { Step } from '../components/Splash';
 import { Flag } from '../components/Flag';
@@ -24,11 +25,13 @@ import {
 	onReadiness,
 	onState,
 	onTraffic,
+	onUpdate,
 	type Locations,
 	type Readiness,
 	type Settings,
 	type State,
 	type Traffic,
+	type Update,
 } from '../lib/core';
 
 /** How long the start waits for the list of countries once it can be asked for. */
@@ -47,6 +50,8 @@ export default function Home({
 	const [state, setState] = useState<State>({ state: 'disconnected' });
 	const [traffic, setTraffic] = useState<Traffic>({ up: 0, down: 0 });
 	const [settings, setSettings] = useState<Settings | null>(null);
+	const [update, setUpdate] = useState<Update | null>(null);
+	const [updateHidden, hideUpdate] = useUpdateHidden(update);
 	const [locations, setLocations] = useState<Locations | null>(null);
 	const [locating, setLocating] = useState(true);
 	const [impatient, setImpatient] = useState(false);
@@ -70,7 +75,9 @@ export default function Home({
 		core.readiness().then((r) => r.ready !== 'starting' && setReadiness(r)).catch(console.error);
 		core.state().then(setState).catch(console.error);
 		core.settings().then(setSettings).catch(console.error);
-		const stops = [onReadiness(setReadiness), onState(setState), onTraffic(setTraffic)];
+		// Known from an earlier run, until the event says otherwise.
+		core.update().then((u) => u && setUpdate(u)).catch(console.error);
+		const stops = [onReadiness(setReadiness), onState(setState), onTraffic(setTraffic), onUpdate(setUpdate)];
 		return () => {
 			stops.forEach((s) => s.then((f) => f()));
 		};
@@ -297,7 +304,7 @@ export default function Home({
 				)}
 			</main>
 
-			<footer className="relative flex flex-col gap-3 px-5 pb-7">
+			<footer className="relative flex flex-col gap-3 px-5 pb-7 [@media(max-height:700px)]:pb-4">
 				{s === 'holding' || stopping ? (
 					<>
 						<button
@@ -337,7 +344,9 @@ export default function Home({
 						}}
 					/>
 				) : null}
-				{s !== 'holding' && !stopping && (
+				{update && !stopping && (update.required || (!updateHidden && s !== 'holding')) ? (
+					<UpdateBanner update={update} s={s} onHide={hideUpdate} />
+				) : s !== 'holding' && !stopping && (
 					<div className="flex flex-wrap justify-center gap-2">
 						<Pill>
 							{t.transport} ·{' '}
@@ -366,6 +375,7 @@ export default function Home({
 				<SettingsSheet
 					settings={settings}
 					address={address}
+					update={update}
 					onChange={save}
 					onSignOut={() => wallet && disconnect(wallet)}
 					onOpen={setSheet}

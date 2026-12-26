@@ -12,6 +12,14 @@ export const en = {
 	close: 'Close',
 	tryAgain: 'Try again',
 
+	// A newer version.
+	update: 'Update',
+	updateTo: (version: string) => `Update to ${version}`,
+	updateAvailable: (version: string) => `Version ${version} is out`,
+	updateRequired: 'Update required',
+	updateRequiredDetail: 'This version may no longer connect to the network.',
+	updateBlocked: 'This version may no longer connect. Disconnect, then update.',
+
 	// The connection's states.
 	loading: {
 		signIn: 'Restoring your sign-in…',

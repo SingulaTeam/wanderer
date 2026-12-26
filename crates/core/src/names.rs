@@ -22,6 +22,20 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ANSWER: usize = 16 << 10;
 const MESSAGE: &str = "application/dns-message";
 
+/// An HTTP client with the certificates it checks a site by.
+pub(crate) fn https() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    // Android's own certificate store is reached through Java, which
+    // nothing here sets up.
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
+    );
+    builder
+}
+
 /// Looks names up. Once its resolver has failed to answer, it is not waited
 /// for again: make a new one for each round of lookups.
 #[derive(Debug)]
@@ -46,19 +60,10 @@ impl Names {
     }
 
     fn at(url: String) -> Self {
-        let builder = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
-        // Android's own certificate store is reached through Java, which
-        // nothing here sets up.
-        #[cfg(target_os = "android")]
-        let builder = builder.tls_certs_only(
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                .iter()
-                .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
-        );
         Self {
-            client: builder
+            client: https()
+                .timeout(TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .inspect_err(|e| tracing::warn!("no DNS-over-HTTPS: {e}"))
                 .ok(),

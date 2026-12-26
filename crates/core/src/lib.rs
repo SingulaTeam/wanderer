@@ -17,6 +17,7 @@
 //! - [`transport`]: Vision or xHTTP, on which cover, in which order.
 //! - [`supervisor`]: the connection's state machine.
 //! - [`problem`]: what went wrong, in terms the person can act on.
+//! - [`updates`]: whether a newer version is out, and must be had.
 
 pub mod daemon;
 mod dns;
@@ -29,3 +30,4 @@ pub mod route;
 pub mod share;
 pub mod supervisor;
 pub mod transport;
+pub mod updates;

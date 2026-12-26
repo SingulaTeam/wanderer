@@ -22,6 +22,13 @@ export const ru: Strings = {
 	close: 'Закрыть',
 	tryAgain: 'Повторить',
 
+	update: 'Обновить',
+	updateTo: (version) => `Обновить до ${version}`,
+	updateAvailable: (version) => `Доступна версия ${version}`,
+	updateRequired: 'Необходимо обновление',
+	updateRequiredDetail: 'Эта версия может больше не подключаться к сети.',
+	updateBlocked: 'Эта версия может больше не подключаться. Отключитесь и обновитесь.',
+
 	loading: {
 		signIn: 'Восстанавливаем вход…',
 		network: 'Связываемся с сетью Singula…',
