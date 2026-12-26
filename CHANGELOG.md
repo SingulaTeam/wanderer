@@ -6,6 +6,10 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-26
+
+Needs Control Planes and nodes updated since 2026-12-26.
+
 ### Added
 
 - IPv6 inside the tunnel: sites and services that have only an IPv6 address
@@ -42,6 +46,7 @@ All notable changes to Wanderer are recorded here. The format follows
   first scan. The camera is asked for on the first scan, and is optional: a
   device without one still installs Wanderer.
 - Android: "Paste" puts a copied link into the field with one tap.
+
 ## [0.8.2] - 2026-12-17
 
 ### Changed
@@ -230,7 +235,8 @@ settle the shared journal on chain. Wanderer 0.5 no longer connects to them.
 
 0.1.0 to 0.4.3 were released before the repository was public.
 
-[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/SingulaTeam/wanderer/compare/v0.8.3...v0.9.0
 [0.8.3]: https://github.com/SingulaTeam/wanderer/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/SingulaTeam/wanderer/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/SingulaTeam/wanderer/compare/v0.8.0...v0.8.1

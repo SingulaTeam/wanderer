@@ -5712,8 +5712,8 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "singula"
-version = "0.5.1"
-source = "git+https://github.com/SingulaTeam/rust-sdk?tag=v0.5.1#7be8d13a4ac1d4847278b7a685b5da200a65d17e"
+version = "0.6.0"
+source = "git+https://github.com/SingulaTeam/rust-sdk?tag=v0.6.0#7f5c3706d00a478a9bd610996b68da5963cd9ed7"
 dependencies = [
  "aes-gcm",
  "alloy-primitives",
@@ -7110,7 +7110,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-app"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "if-addrs",
  "qrcode",
@@ -7135,7 +7135,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-core"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "rand 0.9.5",
@@ -7152,7 +7152,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-daemon"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "rustix",
  "serde_json",
@@ -7167,7 +7167,7 @@ dependencies = [
 
 [[package]]
 name = "wanderer-tunnel"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
