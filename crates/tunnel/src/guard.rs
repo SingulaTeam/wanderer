@@ -8,7 +8,7 @@
 //!
 //! It drops everything the machine sends except to the TUN, the node, the
 //! endpoints the app needs to reconnect, DHCP, and the local network if
-//! allowed; IPv6 is dropped outright, because it is not tunnelled yet. DNS to
+//! allowed; IPv6 is dropped anywhere but to the TUN. DNS to
 //! anything but the TUN is dropped, on the local network too and with no
 //! exception: nodes give their addresses, so there is no name to look up.
 

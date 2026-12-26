@@ -7,16 +7,14 @@
 use std::path::PathBuf;
 
 use wanderer_tunnel::ipc::{PROTOCOL_VERSION, Reply, State, Status, Traffic};
-use wanderer_tunnel::xray::Host;
 use wanderer_tunnel::{GuardPolicy, TunnelPlan};
 
-use crate::guard;
 use crate::xray::{self, Xray};
+use crate::{guard, host};
 
 /// Everything the daemon controls.
 pub(crate) struct Engine {
     xray_binary: PathBuf,
-    host: Host,
     guard_up: bool,
     xray: Option<Xray>,
     /// Bytes from earlier Xray runs since the last connect from `Off`: each
@@ -31,10 +29,9 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    pub(crate) fn new(xray_binary: PathBuf, host: Host) -> Self {
+    pub(crate) fn new(xray_binary: PathBuf) -> Self {
         Self {
             xray_binary,
-            host,
             guard_up: false,
             xray: None,
             earlier: Traffic::default(),
@@ -88,7 +85,7 @@ impl Engine {
         self.stop_xray().await;
         self.xray_exit = None;
 
-        let config = wanderer_tunnel::xray::config(plan, self.host).to_string();
+        let config = wanderer_tunnel::xray::config(plan, host::detect()).to_string();
         match Xray::start(&self.xray_binary, &config).await {
             Ok(x) => {
                 self.xray = Some(x);

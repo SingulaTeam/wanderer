@@ -12,7 +12,7 @@
 //! not leaking, and removes them when it starts again.
 
 use wanderer_tunnel::TUN_NAME;
-use wanderer_tunnel::wfp::{Action, Condition, Family, Filter};
+use wanderer_tunnel::wfp::{Action, Condition, Filter, Layer};
 use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
@@ -22,9 +22,10 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
     FWPM_FILTER_FLAG_NONE, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_SUBLAYER0, FwpmEngineClose0,
-    FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmProviderAdd0, FwpmSubLayerAdd0,
-    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
+    FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
+    FwpmProviderAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
+    FwpmTransactionCommit0,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows_sys::core::GUID;
@@ -162,9 +163,10 @@ impl Engine {
             },
             flags: FWPM_FILTER_FLAG_NONE,
             providerKey: &raw mut provider_key,
-            layerKey: match filter.family {
-                Family::V4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                Family::V6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            layerKey: match filter.layer {
+                Layer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                Layer::AcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
             },
             subLayerKey: SUBLAYER,
             weight: FWP_VALUE0 {

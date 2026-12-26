@@ -22,11 +22,11 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 use wanderer_tunnel::ipc::SOCKET_PATH;
-use wanderer_tunnel::xray::Host;
 
 mod engine;
 mod firewall;
 mod guard;
+mod host;
 #[cfg(unix)]
 mod nft;
 mod server;
@@ -101,9 +101,8 @@ async fn run(args: Args, stop: impl Future<Output = ()>) -> Result<(), String> {
     // the daemon off and reconnects from there.
     guard::remove().await?;
 
-    let host = host();
-    tracing::info!(?host, xray = %args.xray.display(), "starting");
-    let engine = Arc::new(Mutex::new(engine::Engine::new(args.xray, host)));
+    tracing::info!(host = ?host::detect(), xray = %args.xray.display(), "starting");
+    let engine = Arc::new(Mutex::new(engine::Engine::new(args.xray)));
     tokio::select! {
         served = server::serve(&args.socket, Arc::clone(&engine), args.app_grace) => served?,
         () = stop => {}
@@ -121,20 +120,6 @@ fn preflight() -> Result<(), String> {
     } else {
         Err("wandererd must run as root".into())
     }
-}
-
-#[cfg(unix)]
-fn host() -> Host {
-    /// systemd-resolved's own socket, present while it runs.
-    const RESOLVED: &str = "/run/systemd/resolve/io.systemd.Resolve";
-    Host::Linux {
-        systemd_resolved: std::path::Path::new(RESOLVED).exists(),
-    }
-}
-
-#[cfg(windows)]
-fn host() -> Host {
-    Host::Windows
 }
 
 #[cfg(unix)]

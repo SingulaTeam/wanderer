@@ -6,6 +6,12 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- IPv6 inside the tunnel: sites and services that have only an IPv6 address
+  open through a node that has IPv6. Everything else keeps going over IPv4,
+  and IPv6 still never leaves outside the tunnel.
+
 ### Changed
 
 - "Disconnect" frees the subscription's connection at once, for this device or

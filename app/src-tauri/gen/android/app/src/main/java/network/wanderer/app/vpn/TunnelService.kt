@@ -129,9 +129,7 @@ class TunnelService : VpnService() {
             .setMtu(MTU)
             .addAddress(ADDRESS, PREFIX)
             .addDnsServer(DNS)
-            // IPv6 is not tunnelled; routed in here, it goes nowhere rather
-            // than around the tunnel.
-            .addAddress("fd57:616e:6465:7265::1", 128)
+            .addAddress(ADDRESS6, PREFIX6)
             .addRoute("::", 0)
         for ((address, prefix) in Routes.ipv4(allowLan)) {
             builder.addRoute(address, prefix)
@@ -209,6 +207,11 @@ class TunnelService : VpnService() {
         private const val ADDRESS = "198.18.0.1"
         private const val DNS = "198.18.0.2"
         private const val PREFIX = 30
+
+        // A unique local address: with one, systems turn to IPv6 only for
+        // what has no IPv4, so a node without IPv6 costs nothing.
+        private const val ADDRESS6 = "fd57:616e:6465:7265::1"
+        private const val PREFIX6 = 126
         private const val MTU = 1500
 
         @Volatile

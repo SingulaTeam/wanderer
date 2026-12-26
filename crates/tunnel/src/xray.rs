@@ -1,15 +1,21 @@
 //! The Xray configuration for a plan.
 //!
 //! The shape is the one the leak tests passed with: a TUN that takes the two
-//! halves of the IPv4 space (a single `0.0.0.0/0` loses to the existing
-//! default route on metric), the proxy as the first and therefore default
-//! outbound, and no direct outbound at all, so nothing Xray handles can leave
-//! outside the tunnel. DNS sent into the TUN is answered by Xray itself, from
-//! the plan's resolver, through the proxy.
+//! halves of the IPv4 space and of the IPv6 one (a single `0.0.0.0/0` loses to
+//! the existing default route on metric), the proxy as the first and therefore
+//! default outbound, and no direct outbound at all, so nothing Xray handles
+//! can leave outside the tunnel. DNS sent into the TUN is answered by Xray
+//! itself, from the plan's resolver, through the proxy.
 //!
 //! A chain is one outbound per node, each dialled through the one before it;
 //! the last is the default. Addresses that leave the chain early are routed
 //! to their hop's outbound by destination.
+//!
+//! IPv6 is carried inside the tunnel, where the node has it; nodes themselves
+//! are always dialled over IPv4. Xray accepts a connection before the node has
+//! made it, so an app cannot tell that a node has no IPv6 and turn to IPv4 by
+//! itself. The TUN's IPv6 address is therefore a unique local one: systems
+//! prefer IPv4 to it (RFC 6724), and use IPv6 only for what has nothing else.
 //!
 //! Only the TUN differs between systems. On Linux and Windows Xray creates it
 //! and sets its routes; on Android the VPN service does both, with the same
@@ -28,12 +34,28 @@ pub enum Host {
         /// Whether systemd-resolved runs. Xray then points it at the TUN;
         /// without it, Xray refuses to start the TUN when asked to.
         systemd_resolved: bool,
+        /// Whether a new interface gets IPv6. Where it does not, Xray could
+        /// not set the TUN up with it, and only IPv4 is tunnelled.
+        ipv6: bool,
     },
     /// Windows, with Wintun.
-    Windows,
+    Windows {
+        /// As on Linux.
+        ipv6: bool,
+    },
     /// Android: the VPN service owns the interface and hands Xray its
     /// descriptor (see [`ANDROID_TUN_FD`]).
     Android,
+}
+
+impl Host {
+    /// Whether IPv6 goes into the tunnel. The VPN service always takes it.
+    fn ipv6(self) -> bool {
+        match self {
+            Self::Linux { ipv6, .. } | Self::Windows { ipv6 } => ipv6,
+            Self::Android => true,
+        }
+    }
 }
 
 /// The environment variable Xray reads the TUN's descriptor from on
@@ -46,6 +68,9 @@ pub const ANDROID_TUN_FD: &str = "xray.tun.fd";
 /// Docker and VPNs claim the private ranges, and an address one of them also
 /// holds — Docker's networks start at 172.17–172.31 — would collide.
 const GATEWAY: &str = "198.18.0.1/30";
+/// The TUN's IPv6 address, from a prefix of Wanderer's own (RFC 4193); see
+/// above for why not a global one.
+const GATEWAY6: &str = "fd57:616e:6465:7265::1/126";
 /// The TUN's own address, for a system that sets the interface up itself.
 pub const ADDRESS: [u8; 4] = [198, 18, 0, 1];
 /// Where Xray answers DNS sent into the TUN.
@@ -56,6 +81,8 @@ pub const PREFIX: u8 = 30;
 pub const MTU: u16 = 1500;
 /// The default route split in two, each more specific than any default.
 pub const ROUTES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+/// The same for IPv6.
+const ROUTES6: [&str; 2] = ["::/1", "8000::/1"];
 const VISION_FLOW: &str = "xtls-rprx-vision";
 /// The default outbound: the chain's last hop.
 const PROXY: &str = "proxy";
@@ -72,8 +99,9 @@ pub fn config(plan: &TunnelPlan, host: Host) -> Value {
             // Asked through the tunnel, so the resolver sees the node, not
             // the user.
             "servers": [plan.resolver.server()],
-            // IPv6 is not tunnelled yet; the guard drops it.
-            "queryStrategy": "UseIPv4",
+            // An address of a kind that does not go into the tunnel would
+            // only be dropped by the guard.
+            "queryStrategy": if host.ipv6() { "UseIP" } else { "UseIPv4" },
         },
         "inbounds": [{
             "tag": "tun",
@@ -110,23 +138,31 @@ pub fn config(plan: &TunnelPlan, host: Host) -> Value {
 
 fn tun(host: Host) -> Value {
     let dns = std::net::Ipv4Addr::from(DNS).to_string();
+    let mut gateway = vec![GATEWAY];
+    let mut routes = ROUTES.to_vec();
+    if host.ipv6() {
+        gateway.push(GATEWAY6);
+        routes.extend(ROUTES6);
+    }
     match host {
-        Host::Linux { systemd_resolved } => json!({
+        Host::Linux {
+            systemd_resolved, ..
+        } => json!({
             "name": TUN_NAME,
             "mtu": MTU,
-            "gateway": [GATEWAY],
-            "autoSystemRoutingTable": ROUTES,
+            "gateway": gateway,
+            "autoSystemRoutingTable": routes,
             "autoSystemDnsToGateway": systemd_resolved,
         }),
-        Host::Windows => json!({
+        Host::Windows { .. } => json!({
             "name": TUN_NAME,
             "mtu": MTU,
-            "gateway": [GATEWAY],
+            "gateway": gateway,
             // Set on the adapter; inside the gateway's /30, as the leak
             // filters need.
             "dns": [dns],
-            "autoSystemRoutingTable": ROUTES,
-            // While Xray runs: DNS only through the TUN, and IPv6, which has
+            "autoSystemRoutingTable": routes,
+            // While Xray runs: DNS only through the TUN, and IPv6, if it has
             // no route into it, not at all. The guard covers the rest, and
             // the time Xray does not run.
             "autoSystemWfpBlockLeak": ["dns", "misconfigtun"],
@@ -283,6 +319,7 @@ mod tests {
 
     const HOST: Host = Host::Linux {
         systemd_resolved: true,
+        ipv6: true,
     };
 
     #[test]
@@ -339,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             c["inbounds"][0]["settings"]["autoSystemRoutingTable"],
-            json!(ROUTES)
+            json!(["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"])
         );
         assert_eq!(c["log"]["access"], "none");
     }
@@ -348,7 +385,7 @@ mod tests {
     fn each_system_gets_its_own_tun() {
         let tun = |host| config(&plan(Transport::Vision), host)["inbounds"][0]["settings"].clone();
         assert_eq!(tun(HOST)["autoSystemDnsToGateway"], true);
-        let windows = tun(Host::Windows);
+        let windows = tun(Host::Windows { ipv6: true });
         assert_eq!(windows["dns"], json!(["198.18.0.2"]));
         assert_eq!(
             windows["autoSystemWfpBlockLeak"],
@@ -357,6 +394,49 @@ mod tests {
         let android = tun(Host::Android);
         assert_eq!(android["name"], TUN_NAME, "or Xray lists the interfaces");
         assert!(android["gateway"].is_null() && android["autoSystemRoutingTable"].is_null());
+    }
+
+    #[test]
+    fn ipv6_goes_into_the_tunnel_where_the_system_has_it() {
+        for (host, ipv6) in [
+            (HOST, true),
+            (Host::Windows { ipv6: true }, true),
+            (
+                Host::Linux {
+                    systemd_resolved: true,
+                    ipv6: false,
+                },
+                false,
+            ),
+            (Host::Windows { ipv6: false }, false),
+        ] {
+            let c = config(&plan(Transport::Vision), host);
+            let tun = &c["inbounds"][0]["settings"];
+            let count = if ipv6 { 2 } else { 1 };
+            assert_eq!(tun["gateway"].as_array().unwrap().len(), count, "{host:?}");
+            assert_eq!(
+                tun["autoSystemRoutingTable"].as_array().unwrap().len(),
+                2 * count,
+                "{host:?}"
+            );
+            let strategy = if ipv6 { "UseIP" } else { "UseIPv4" };
+            assert_eq!(c["dns"]["queryStrategy"], strategy, "{host:?}");
+        }
+        let android = config(&plan(Transport::Vision), Host::Android);
+        assert_eq!(android["dns"]["queryStrategy"], "UseIP");
+    }
+
+    #[test]
+    fn the_tun_has_a_unique_local_ipv6_address() {
+        // With a global one systems would prefer IPv6, also at a node that
+        // has none.
+        let address = GATEWAY6.split('/').next().unwrap();
+        assert!(
+            address
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .is_unique_local()
+        );
     }
 
     #[test]
