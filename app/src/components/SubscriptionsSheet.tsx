@@ -58,7 +58,9 @@ export function SubscriptionsSheet({
 				)}
 
 				<ul className="flex flex-col gap-2.5">
-					{owned.length === 0 && <li className="text-sm text-muted">{t.noSubscriptionsYet}</li>}
+					{owned.length === 0 && (
+						<li className="text-sm text-muted">{account ? t.noSubscriptionsYet : t.accountUnreadDetail}</li>
+					)}
 					{owned.map((s) => (
 						<li key={s.token}>
 							<Row

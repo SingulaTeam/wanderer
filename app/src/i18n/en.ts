@@ -13,7 +13,15 @@ export const en = {
 	tryAgain: 'Try again',
 
 	// The connection's states.
-	starting: 'Starting…',
+	loading: {
+		signIn: 'Restoring your sign-in…',
+		network: 'Reaching the Singula network…',
+		account: 'Checking your subscription…',
+		locations: 'Loading the list of countries…',
+	},
+	loadingSlow: 'Taking longer than usual. The network here may be slow.',
+	accountUnread: 'Subscription not checked',
+	accountUnreadDetail: 'Could not read it from the network. Trying again every few seconds.',
 	notReady: 'Not ready',
 	notProtected: 'Not protected',
 	notProtectedDetail: 'Traffic leaves this device directly',

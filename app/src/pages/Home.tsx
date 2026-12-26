@@ -13,6 +13,7 @@ import { SubscriptionCard } from '../components/SubscriptionCard';
 import { SubscriptionsSheet } from '../components/SubscriptionsSheet';
 import { PlanSheet } from '../components/PlanSheet';
 import { SigningFlow } from '../components/SigningFlow';
+import type { Step } from '../components/Splash';
 import { Flag } from '../components/Flag';
 import { WindowControls } from '../components/WindowControls';
 import { useI18n } from '../i18n';
@@ -30,13 +31,28 @@ import {
 	type Traffic,
 } from '../lib/core';
 
-export default function Home({ address }: { address: string }) {
+/** How long the start waits for the list of countries once it can be asked for. */
+const LOCATIONS_PATIENCE_MS = 6_000;
+
+export default function Home({
+	address,
+	onWaiting,
+}: {
+	address: string;
+	/** Told what the screen waits for before it can be shown; null once it is. */
+	onWaiting: (step: Step | null) => void;
+}) {
 	const { t, country, locale } = useI18n();
 	const [readiness, setReadiness] = useState<Readiness>({ ready: 'starting' });
 	const [state, setState] = useState<State>({ state: 'disconnected' });
 	const [traffic, setTraffic] = useState<Traffic>({ up: 0, down: 0 });
 	const [settings, setSettings] = useState<Settings | null>(null);
 	const [locations, setLocations] = useState<Locations | null>(null);
+	const [locating, setLocating] = useState(true);
+	const [impatient, setImpatient] = useState(false);
+	// Whether the screen has been shown: from then on nothing hides it but
+	// the core starting anew.
+	const [shown, setShown] = useState(false);
 	const [sheet, setSheet] = useState<'route' | 'settings' | 'subscriptions' | 'diagnostics' | 'plan' | 'share' | 'join' | null>(null);
 	// A shared link that opened the app, to confirm before connecting.
 	const [joinLink, setJoinLink] = useState('');
@@ -50,7 +66,8 @@ export default function Home({ address }: { address: string }) {
 	const explain = useExplain();
 
 	useEffect(() => {
-		core.readiness().then(setReadiness).catch(console.error);
+		// The events say more than an answer from before them.
+		core.readiness().then((r) => r.ready !== 'starting' && setReadiness(r)).catch(console.error);
 		core.state().then(setState).catch(console.error);
 		core.settings().then(setSettings).catch(console.error);
 		const stops = [onReadiness(setReadiness), onState(setState), onTraffic(setTraffic)];
@@ -74,10 +91,19 @@ export default function Home({ address }: { address: string }) {
 	}, []);
 
 	const loadLocations = useCallback(() => {
-		core.locations().then(setLocations).catch(() => setLocations(null));
+		setLocating(true);
+		core
+			.locations()
+			.then(setLocations)
+			// The list from before, if there is one, is better than none.
+			.catch(console.error)
+			.finally(() => setLocating(false));
 	}, []);
 	useEffect(() => {
-		if (readiness.ready === 'yes') loadLocations();
+		if (readiness.ready !== 'yes') return;
+		loadLocations();
+		const timer = setTimeout(() => setImpatient(true), LOCATIONS_PATIENCE_MS);
+		return () => clearTimeout(timer);
 	}, [readiness.ready, loadLocations]);
 
 	// The session's clock starts when it first carries traffic, and keeps
@@ -102,6 +128,27 @@ export default function Home({ address }: { address: string }) {
 	const joined = s === 'connected' && state.nodes.length === 0;
 	const live = s === 'connecting' || s === 'connected' || s === 'holding' || s === 'disconnecting';
 	const stopping = s === 'disconnecting';
+
+	// Until it is known what there is to press, there is nothing to press. A
+	// connection under way is shown at once, though: it must be possible to
+	// stop it.
+	const waiting: Step | null =
+		readiness.ready === 'starting' || !settings
+			? 'network'
+			: readiness.ready === 'no' || live || shown
+				? null
+				: !sub.account && !sub.unread
+					? 'account'
+					: sub.active && !locations && locating && !impatient
+						? 'locations'
+						: null;
+	useEffect(() => {
+		onWaiting(waiting);
+		if (waiting === null && readiness.ready === 'yes') setShown(true);
+	}, [waiting, readiness.ready, onWaiting]);
+	// Signed out: the next sign-in starts from the beginning.
+	useEffect(() => () => onWaiting('network'), [onWaiting]);
+
 	const orbit: Orbit =
 		s === 'connected' ? 'on' : s === 'holding' ? 'holding' : s === 'connecting' ? 'connecting' : stopping ? 'stopping' : 'idle';
 	const press = () => (live ? core.disconnect() : core.connect()).catch(console.error);
@@ -137,8 +184,7 @@ export default function Home({ address }: { address: string }) {
 
 	let title = t.notProtected;
 	let detail = t.notProtectedDetail;
-	if (readiness.ready === 'starting') [title, detail] = [t.starting, ''];
-	else if (readiness.ready === 'no') [title, detail] = [t.notReady, readiness.reason];
+	if (readiness.ready === 'no') [title, detail] = [t.notReady, readiness.reason];
 	else if (s === 'connecting') [title, detail] = [t.connecting, t.connectingDetail];
 	else if (joined) [title, detail] = [t.protected, t.sharedConnectionDetail];
 	else if (s === 'connected')
@@ -157,8 +203,10 @@ export default function Home({ address }: { address: string }) {
 		];
 	else if (stopping) [title, detail] = [t.disconnecting, t.disconnectingDetail];
 	else if (s === 'failed') [title, detail] = [t.stopped, explain(state.problem)];
-	else if (readiness.ready === 'yes' && sub.account && !sub.active) detail = t.needSubscription;
+	else if (!sub.account) [title, detail] = [t.accountUnread, t.accountUnreadDetail];
+	else if (!sub.active) detail = t.needSubscription;
 
+	if (waiting) return null;
 	return (
 		<div className="relative mx-auto flex h-full max-w-md flex-col overflow-hidden">
 			<Glow orbit={orbit} />
@@ -278,7 +326,7 @@ export default function Home({ address }: { address: string }) {
 						onManage={() => setSheet('subscriptions')}
 						onChoosePlan={() => setSheet('plan')}
 					/>
-				) : (
+				) : live || sub.active ? (
 					<RouteCard
 						route={route}
 						star={s === 'connected' && state.nodes.length === 1 ? state.nodes[0] : null}
@@ -288,7 +336,7 @@ export default function Home({ address }: { address: string }) {
 							setSheet('route');
 						}}
 					/>
-				)}
+				) : null}
 				{s !== 'holding' && !stopping && (
 					<div className="flex flex-wrap justify-center gap-2">
 						<Pill>
@@ -303,6 +351,8 @@ export default function Home({ address }: { address: string }) {
 			{sheet === 'route' && settings && (
 				<RouteSheet
 					locations={locations}
+					locating={locating}
+					onReload={loadLocations}
 					settings={settings}
 					mode={settings.mode}
 					slots={sub.current?.slots ?? null}

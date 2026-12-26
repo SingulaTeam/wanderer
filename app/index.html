@@ -6,7 +6,12 @@
 		<title>Wanderer</title>
 	</head>
 	<body>
-		<div id="root"></div>
+		<div id="root">
+			<!-- Until the app has loaded; the start-up screen takes its place. -->
+			<div class="fixed inset-0 bg-bg">
+				<img src="/wanderer-logo.png" alt="" width="900" height="500" class="absolute left-1/2 top-1/2 h-14 w-auto max-w-none -translate-x-1/2 -translate-y-1/2" />
+			</div>
+		</div>
 		<script type="module" src="/src/main.tsx"></script>
 	</body>
 </html>

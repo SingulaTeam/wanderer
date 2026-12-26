@@ -367,6 +367,9 @@ pub(crate) struct Core {
     ready: Mutex<Option<(Client, Reach)>>,
     /// The relay to Control Planes' fronts, kept for the app's life.
     relay: Mutex<Option<Relay>>,
+    /// The signed-in wallet, from the moment it signs in: its supervisor
+    /// comes once the core is ready.
+    wallet: watch::Sender<Option<Address>>,
     session: Mutex<Option<(Address, Handle)>>,
     settings: Mutex<Settings>,
     /// Stars' owners, read once for the locations' survey.
@@ -390,6 +393,7 @@ impl Core {
             readiness,
             ready: Mutex::new(None),
             relay: Mutex::new(None),
+            wallet: watch::channel(None).0,
             session: Mutex::new(None),
             settings: Mutex::new(settings),
             owners: wanderer_core::route::Owners::default(),
@@ -412,9 +416,23 @@ impl Core {
                     Readiness::No { reason }
                 }
             };
-            core.app.emit("core:readiness", &readiness).ok();
-            core.readiness.send_replace(readiness);
+            core.set_readiness(&readiness);
         });
+    }
+
+    /// Tries again to get ready, unless it is ready or trying already.
+    pub(crate) fn retry(self: &Arc<Self>) {
+        if matches!(self.readiness(), Readiness::No { .. }) {
+            self.set_readiness(&Readiness::Starting);
+            self.start();
+        }
+    }
+
+    /// Kept before it is told: a webview that asks after missing the event
+    /// must not get the old answer.
+    fn set_readiness(&self, readiness: &Readiness) {
+        self.readiness.send_replace(readiness.clone());
+        self.app.emit("core:readiness", readiness).ok();
     }
 
     /// Reads the contract directory every `DIRECTORY_REFRESH` and, when a
@@ -622,23 +640,27 @@ impl Core {
 
     /// Runs a supervisor for `address`, replacing one for another wallet.
     pub(crate) async fn signed_in(self: &Arc<Self>, address: Address) {
+        self.wallet.send_replace(Some(address));
         if matches!(&*self.session.lock().await, Some((a, _)) if *a == address) {
             return;
         }
-        self.signed_out().await;
+        self.end_session().await;
 
-        // Supervisors need the core; wait for it.
+        // Supervisors need the core; wait for it, through however many tries
+        // it takes.
         let mut readiness = self.readiness.subscribe();
-        let ready = match readiness.wait_for(|r| *r != Readiness::Starting).await {
-            Ok(r) => *r == Readiness::Yes,
-            Err(_) => false,
-        };
-        if !ready {
+        if readiness.wait_for(|r| *r == Readiness::Yes).await.is_err() {
             return;
         }
         let Some((client, reach)) = self.ready.lock().await.clone() else {
             return;
         };
+        // Signed out meanwhile, or in twice: one supervisor, for the wallet
+        // signed in now.
+        let mut session = self.session.lock().await;
+        if *self.wallet.borrow() != Some(address) || session.is_some() {
+            return;
+        }
 
         let wallet = WebviewWallet::new(address, self.app.clone(), Arc::clone(&self.signatures));
         let handle = supervisor::spawn(client, Arc::new(wallet), reach.clone(), engine());
@@ -653,11 +675,16 @@ impl Core {
         if held {
             handle.connect(self.supervisor_settings().await).await;
         }
-        *self.session.lock().await = Some((address, handle));
+        *session = Some((address, handle));
     }
 
-    /// Stops the signed-in wallet's supervisor, disconnecting.
+    /// Forgets the signed-in wallet and stops its supervisor, disconnecting.
     pub(crate) async fn signed_out(&self) {
+        self.wallet.send_replace(None);
+        self.end_session().await;
+    }
+
+    async fn end_session(&self) {
         if let Some((_, handle)) = self.session.lock().await.take() {
             disconnect_and_wait(&handle).await;
         }
@@ -866,13 +893,7 @@ impl Core {
     }
 
     async fn signed(&self) -> Result<(Client, Address), String> {
-        let address = self
-            .session
-            .lock()
-            .await
-            .as_ref()
-            .map(|(a, _)| *a)
-            .ok_or("sign in first")?;
+        let address = (*self.wallet.borrow()).ok_or("sign in first")?;
         let client = self
             .ready
             .lock()

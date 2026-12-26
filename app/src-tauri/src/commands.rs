@@ -23,9 +23,7 @@ pub(crate) fn readiness(core: Shared<'_>) -> Readiness {
 /// Tries again to get ready, after the person started the service, say.
 #[tauri::command]
 pub(crate) fn retry(core: Shared<'_>) {
-    if core.readiness() != Readiness::Yes {
-        core.start();
-    }
+    core.retry();
 }
 
 #[tauri::command]

@@ -22,7 +22,15 @@ export const ru: Strings = {
 	close: 'Закрыть',
 	tryAgain: 'Повторить',
 
-	starting: 'Запуск…',
+	loading: {
+		signIn: 'Восстанавливаем вход…',
+		network: 'Связываемся с сетью Singula…',
+		account: 'Проверяем подписку…',
+		locations: 'Загружаем список стран…',
+	},
+	loadingSlow: 'Дольше обычного. Возможно, сеть здесь медленная.',
+	accountUnread: 'Подписка не проверена',
+	accountUnreadDetail: 'Не удалось прочитать её из сети. Пробуем снова каждые несколько секунд.',
 	notReady: 'Не готово',
 	notProtected: 'Не защищено',
 	notProtectedDetail: 'Трафик выходит с устройства напрямую',

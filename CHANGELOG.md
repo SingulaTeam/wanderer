@@ -15,6 +15,8 @@ Needs Control Planes and nodes updated since 2026-12-26.
 - IPv6 inside the tunnel: sites and services that have only an IPv6 address
   open through a node that has IPv6. Everything else keeps going over IPv4,
   and IPv6 still never leaves outside the tunnel.
+- A start-up screen that says what the app is waiting for. The home screen
+  comes once the subscription is known, so nothing can be pressed too early.
 
 ### Changed
 
@@ -34,6 +36,17 @@ Needs Control Planes and nodes updated since 2026-12-26.
   system's DNS is asked only if it does not answer within 3 seconds.
 - A node is reached only at the IPv4 address it gives. The Network Guard no
   longer lets any DNS query out beside the tunnel.
+- The route can be edited only once the list of countries has been read, and
+  a list read before is kept when reading it again fails.
+- When the subscription cannot be read, the home screen says so, and reads it
+  again every 5 seconds instead of every 30.
+
+### Fixed
+
+- The subscription could be asked for a moment too early at start-up, which
+  left the button disabled for half a minute.
+- "Try again" after a failed start left the wallet signed out until the app was
+  restarted.
 
 ## [0.8.3] - 2026-12-17
 
