@@ -47,16 +47,16 @@ pub struct Wanted {
 pub struct Offered {
     /// The Control Plane that holds it.
     pub cp: StarId,
-    /// The owner of that Control Plane.
-    pub cp_owner: Address,
+    /// The owner of that Control Plane, if it was read.
+    pub cp_owner: Option<Address>,
     /// The node.
     pub node: StarId,
     /// Where it says it is.
     pub country: Option<Country>,
     /// How busy it is, from 0 to 1.
     pub load: f32,
-    /// The owner of the node.
-    pub node_owner: Address,
+    /// The owner of the node, if it was read.
+    pub node_owner: Option<Address>,
 }
 
 /// One hop of a chosen route.
@@ -214,10 +214,11 @@ fn fill<'a>(
     false
 }
 
-/// Whether two hops have no operator in common.
+/// Whether two hops are known to have no operator in common.
 fn apart(a: &Offered, b: &Offered) -> bool {
-    let theirs = [b.cp_owner, b.node_owner];
-    !theirs.contains(&a.cp_owner) && !theirs.contains(&a.node_owner)
+    let (ours, theirs) = ([a.cp_owner, a.node_owner], [b.cp_owner, b.node_owner]);
+    let known = |owners: [Option<Address>; 2]| owners.iter().all(Option::is_some);
+    known(ours) && known(theirs) && !ours.iter().any(|o| theirs.contains(o))
 }
 
 /// Stars' owners, read once: an owner is fixed at registration.
@@ -233,29 +234,38 @@ impl Owners {
             .copied()
     }
 
-    /// The owner of `star`, or `None` if it cannot be read.
-    pub async fn of<R, S>(&self, singula: &Singula<R, S>, star: StarId) -> Option<Address>
+    /// Reads the owners of those of `stars` not known yet, in one request.
+    /// One that cannot be read stays unknown.
+    async fn learn<R, S>(&self, singula: &Singula<R, S>, stars: impl Iterator<Item = StarId>)
     where
         R: singula::chain::Rpc + 'static,
         S: singula::client::store::Store + 'static,
     {
-        if let Some(owner) = self.known(star) {
-            return Some(owner);
-        }
-        let owner = singula.chain().star(star).await.ok()??.owner;
+        let mut unknown: Vec<StarId> = stars.filter(|s| self.known(*s).is_none()).collect();
+        unknown.sort_unstable();
+        unknown.dedup();
+        let read = match singula.chain().stars(&unknown).await {
+            Ok(read) => read,
+            Err(e) => {
+                tracing::warn!("cannot read who runs the nodes: {e}");
+                return;
+            }
+        };
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(star, owner);
-        Some(owner)
+            .extend(read.into_iter().flatten().map(|star| (star.id, star.owner)));
     }
 }
 
-/// Every node the Control Planes `cps` hold and can serve now, with their
-/// owners. A Control Plane that does not answer in time — within
-/// [`LIST_GRACE`] of the first that offered a node — or a Star whose owner
-/// cannot be read, is left out.
-pub async fn survey<R, S>(singula: &Singula<R, S>, owners: &Owners, cps: &[StarId]) -> Vec<Offered>
+/// Every node the Control Planes `cps` hold and can serve now, and with
+/// `owners` who runs them. A Control Plane that does not answer in time —
+/// within [`LIST_GRACE`] of the first that offered a node — is left out.
+pub async fn survey<R, S>(
+    singula: &Singula<R, S>,
+    owners: Option<&Owners>,
+    cps: &[StarId],
+) -> Vec<Offered>
 where
     R: singula::chain::Rpc + 'static,
     S: singula::client::store::Store + 'static,
@@ -288,24 +298,24 @@ where
         let Ok(Some((cp, nodes))) = listed else {
             continue;
         };
-        let Some(cp_owner) = owners.of(singula, cp).await else {
-            continue;
-        };
-        for node in nodes.into_iter().filter(|n| n.available) {
-            let Some(node_owner) = owners.of(singula, node.star).await else {
-                continue;
-            };
-            offered.push(Offered {
-                cp,
-                cp_owner,
-                node: node.star,
-                country: node.country,
-                load: node.load,
-                node_owner,
-            });
-        }
+        offered.extend(nodes.into_iter().filter(|n| n.available).map(|n| Offered {
+            cp,
+            cp_owner: None,
+            node: n.star,
+            country: n.country,
+            load: n.load,
+            node_owner: None,
+        }));
         if until.is_none() && !offered.is_empty() {
             until = Some(tokio::time::Instant::now() + LIST_GRACE);
+        }
+    }
+    if let Some(owners) = owners {
+        owners
+            .learn(singula, offered.iter().flat_map(|o| [o.cp, o.node]))
+            .await;
+        for o in &mut offered {
+            (o.cp_owner, o.node_owner) = (owners.known(o.cp), owners.known(o.node));
         }
     }
     offered
@@ -324,11 +334,11 @@ mod tests {
     fn offered(cp: u64, cp_owner: u8, node: u64, node_owner: u8, c: &str, load: f32) -> Offered {
         Offered {
             cp: StarId(cp),
-            cp_owner: Address([cp_owner; 20]),
+            cp_owner: Some(Address([cp_owner; 20])),
             node: StarId(node),
             country: country(c),
             load,
-            node_owner: Address([node_owner; 20]),
+            node_owner: Some(Address([node_owner; 20])),
         }
     }
 

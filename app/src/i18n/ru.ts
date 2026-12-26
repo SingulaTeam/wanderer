@@ -41,10 +41,18 @@ export const ru: Strings = {
 	notReady: 'Не готово',
 	notProtected: 'Не защищено',
 	notProtectedDetail: 'Трафик выходит с устройства напрямую',
-	connecting: 'Подключение…',
 	connectingDetail: 'Пока что ничего не выходит с устройства',
+	step: {
+		preparing: 'Готовим подключение…',
+		choosing: 'Выбираем ноду…',
+		opening: (node, hop, hops) =>
+			hops > 1 ? `Хоп ${hop} из ${hops}: открываем сессию на ноде\u00a0${node}…` : `Открываем сессию на ноде\u00a0${node}…`,
+		trying: (node, way, ways) => `Ищем путь к ноде\u00a0${node}: ${way} из ${ways}…`,
+		checking: (hop, hops) =>
+			hops > 1 ? `Хоп ${hop} из ${hops}: проверяем, что трафик проходит…` : 'Проверяем, что трафик проходит…',
+		waiting: 'Сейчас попробуем снова…',
+	},
 	protected: 'Защищено',
-	reconnecting: 'Переподключение',
 	reconnectingDetail: 'Ничего не выйдет с устройства, пока туннель не вернётся. Делать ничего не нужно.',
 	disconnecting: 'Отключение…',
 	disconnectingDetail: 'Доводим начатый запрос до конца. Пока он не закончится, блокировка держит трафик.',

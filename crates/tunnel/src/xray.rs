@@ -238,17 +238,7 @@ fn tag(i: usize, count: usize) -> String {
 /// first.
 fn hops(plan: &TunnelPlan) -> Vec<Value> {
     let count = plan.onward.len() + 1;
-    let (flow, network) = match &plan.transport {
-        Transport::Vision => (VISION_FLOW, "raw"),
-        Transport::Xhttp { .. } => ("", "xhttp"),
-    };
-    let mut first = vless(&tag(0, count), plan.node, &plan.uuid, &plan.reality, flow);
-    first["streamSettings"]["network"] = json!(network);
-    if let Transport::Xhttp { path } = &plan.transport {
-        first["streamSettings"]["xhttpSettings"] = json!({ "path": path, "mode": "auto" });
-    }
-
-    let mut outbounds = vec![first];
+    let mut outbounds = vec![entry(plan, &tag(0, count))];
     for (i, hop) in plan.onward.iter().enumerate() {
         let mut next = vless(&tag(i + 1, count), hop.node, &hop.uuid, &hop.reality, "");
         next["streamSettings"]["sockopt"] = json!({ "dialerProxy": tag(i, count) });
@@ -256,6 +246,21 @@ fn hops(plan: &TunnelPlan) -> Vec<Value> {
     }
     outbounds.reverse();
     outbounds
+}
+
+/// The outbound to the plan's first node, tagged `tag`.
+#[must_use]
+pub fn entry(plan: &TunnelPlan, tag: &str) -> Value {
+    let (flow, network) = match &plan.transport {
+        Transport::Vision => (VISION_FLOW, "raw"),
+        Transport::Xhttp { .. } => ("", "xhttp"),
+    };
+    let mut outbound = vless(tag, plan.node, &plan.uuid, &plan.reality, flow);
+    outbound["streamSettings"]["network"] = json!(network);
+    if let Transport::Xhttp { path } = &plan.transport {
+        outbound["streamSettings"]["xhttpSettings"] = json!({ "path": path, "mode": "auto" });
+    }
+    outbound
 }
 
 /// VLESS over REALITY on raw TCP to `node`.

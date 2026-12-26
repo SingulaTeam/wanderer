@@ -15,6 +15,7 @@ import { PlanSheet } from '../components/PlanSheet';
 import { UpdateBanner, useUpdateHidden } from '../components/UpdateBanner';
 import { SigningFlow } from '../components/SigningFlow';
 import type { Step } from '../components/Splash';
+import { Progress } from '../components/Progress';
 import { Flag } from '../components/Flag';
 import { WindowControls } from '../components/WindowControls';
 import { useI18n } from '../i18n';
@@ -197,7 +198,7 @@ export default function Home({
 	let title = t.notProtected;
 	let detail = t.notProtectedDetail;
 	if (readiness.ready === 'no') [title, detail] = [t.notReady, readiness.reason];
-	else if (s === 'connecting') [title, detail] = [t.connecting, t.connectingDetail];
+	else if (s === 'connecting') detail = t.connectingDetail;
 	else if (joined) [title, detail] = [t.protected, t.sharedConnectionDetail];
 	else if (s === 'connected')
 		[title, detail] = [
@@ -207,12 +208,8 @@ export default function Home({
 				.join(' · '),
 		];
 	else if (s === 'holding')
-		[title, detail] = [
-			t.reconnecting,
-			state.problem.kind === 'route'
-				? explain(state.problem)
-				: t.reconnectingDetail,
-		];
+		// Why, unless that is all there is to say.
+		detail = state.problem.kind === 'lost' ? t.reconnectingDetail : explain(state.problem);
 	else if (stopping) [title, detail] = [t.disconnecting, t.disconnectingDetail];
 	else if (s === 'failed') [title, detail] = [t.stopped, explain(state.problem)];
 	else if (!sub.account) [title, detail] = [t.accountUnread, t.accountUnreadDetail];
@@ -269,9 +266,15 @@ export default function Home({
 			</div>
 
 			<main className="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-6 px-5 [@media(max-height:700px)]:gap-4">
-				<div className="flex flex-col gap-2 text-center">
-					<h1 className="text-[26px] font-semibold tracking-tight">{title}</h1>
-					{detail && <p className="mx-auto max-w-[300px] break-words text-sm leading-snug text-muted">{detail}</p>}
+				<div className="flex w-full flex-col gap-2 text-center">
+					{(s === 'connecting' || s === 'holding') && readiness.ready !== 'no' ? (
+						<Progress step={state.step ?? null} hops={settings?.route.length ?? 1} note={detail} holding={s === 'holding'} />
+					) : (
+						<>
+							<h1 className="text-[26px] font-semibold tracking-tight">{title}</h1>
+							{detail && <p className="mx-auto max-w-[300px] break-words text-sm leading-snug text-muted">{detail}</p>}
+						</>
+					)}
 				</div>
 
 				{state.state === 'connected' && state.notice && state.notice.at !== dismissed && (

@@ -33,10 +33,18 @@ export const en = {
 	notReady: 'Not ready',
 	notProtected: 'Not protected',
 	notProtectedDetail: 'Traffic leaves this device directly',
-	connecting: 'Connecting…',
 	connectingDetail: 'Nothing leaves this device meanwhile',
+	step: {
+		preparing: 'Getting ready…',
+		choosing: 'Choosing a node…',
+		opening: (node: number, hop: number, hops: number) =>
+			hops > 1 ? `Hop ${hop} of ${hops}: opening a session at node\u00a0${node}…` : `Opening a session at node\u00a0${node}…`,
+		trying: (node: number, way: number, ways: number) => `Finding a way to node\u00a0${node}: ${way} of ${ways}…`,
+		checking: (hop: number, hops: number) =>
+			hops > 1 ? `Hop ${hop} of ${hops}: checking that traffic gets through…` : 'Checking that traffic gets through…',
+		waiting: 'Trying again in a moment…',
+	},
 	protected: 'Protected',
-	reconnecting: 'Reconnecting',
 	reconnectingDetail: 'Nothing leaves this device until the tunnel is back. No need to do anything.',
 	disconnecting: 'Disconnecting…',
 	disconnectingDetail: 'Finishing the request under way. Until it ends, the kill switch holds traffic.',

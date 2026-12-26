@@ -11,7 +11,7 @@
 //! anyway: nobody new hears from this device, and nothing about the person
 //! is in the request.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -46,9 +46,10 @@ pub(crate) enum Outcome {
 /// A load to ask for through the tunnel.
 #[derive(Debug, Clone)]
 pub struct Load {
-    url: String,
+    url: reqwest::Url,
     host: String,
-    addresses: Vec<SocketAddr>,
+    addresses: Vec<Ipv4Addr>,
+    port: u16,
     body: String,
     still: Duration,
 }
@@ -67,7 +68,10 @@ impl Load {
     }
 
     fn at(url: &str, at: &Resolved, contract: Address) -> Option<Self> {
-        let host = reqwest::Url::parse(url).ok()?.host_str()?.to_owned();
+        let url = reqwest::Url::parse(url).ok()?;
+        let host = url.host_str()?.to_owned();
+        let port = url.port_or_known_default()?;
+        at.addresses.first()?;
         let calls: Vec<Value> = (0..COPIES)
             .map(|id| {
                 json!({
@@ -79,14 +83,10 @@ impl Load {
             })
             .collect();
         Some(Self {
-            url: url.to_owned(),
+            url,
             host,
-            // The port is the URL's; the one given here is unused.
-            addresses: at
-                .ips()
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, 0))
-                .collect(),
+            addresses: at.addresses.clone(),
+            port,
             body: Value::Array(calls).to_string(),
             still: STILL_TIMEOUT,
         })
@@ -97,18 +97,45 @@ impl Load {
         &self.host
     }
 
-    /// Asks for it over a new connection.
-    pub(crate) async fn ask(&self) -> Outcome {
+    /// Where the RPC node is.
+    pub(crate) fn at_node(&self) -> SocketAddrV4 {
+        let first = self.addresses.first().copied();
+        SocketAddrV4::new(first.unwrap_or(Ipv4Addr::UNSPECIFIED), self.port)
+    }
+
+    /// Asks for it, again if it freezes: once may be a poor network.
+    pub(crate) async fn ask_twice(&self, entry: Option<u16>) -> Outcome {
+        match self.ask(entry).await {
+            Outcome::Frozen => self.ask(entry).await,
+            outcome => outcome,
+        }
+    }
+
+    /// Asks for it over a new connection: to the RPC node, or to the local
+    /// port `entry`, which leads there.
+    async fn ask(&self, entry: Option<u16>) -> Outcome {
+        let mut url = self.url.clone();
+        let mut addresses = self.addresses.clone();
+        if let Some(port) = entry {
+            addresses = vec![Ipv4Addr::LOCALHOST];
+            if url.set_port(Some(port)).is_err() {
+                return Outcome::Silent;
+            }
+        }
+        // The port is the URL's; the one given here is unused.
+        let addresses: Vec<SocketAddr> = addresses.iter().map(|&ip| (ip, 0).into()).collect();
         let client = names::https()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(&self.host, &self.addresses)
+            .resolve_to_addrs(&self.host, &addresses)
             .build();
         let Ok(client) = client.inspect_err(|e| tracing::warn!("no load to ask for: {e}")) else {
             return Outcome::Silent;
         };
         let request = client
-            .post(&self.url)
+            .post(url)
+            // Without the entry's port, which is nothing to the RPC node.
+            .header("host", self.url.authority())
             .header("content-type", "application/json")
             .body(self.body.clone())
             .send();
@@ -130,6 +157,35 @@ impl Load {
             }
         }
     }
+}
+
+/// A local port that leads to `to` and passes the first 16 KB of what each
+/// connection answers, as a network that freezes them does.
+#[cfg(test)]
+pub(crate) async fn freezing(to: SocketAddr) -> u16 {
+    use tokio::io::AsyncReadExt as _;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((device, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut from_device, mut to_device) = device.into_split();
+                let there = tokio::net::TcpStream::connect(to).await.unwrap();
+                let (from_node, mut to_node) = there.into_split();
+                let up = tokio::io::copy(&mut from_device, &mut to_node);
+                let down = async {
+                    let mut first = from_node.take(16 << 10);
+                    let _ = tokio::io::copy(&mut first, &mut to_device).await;
+                    std::future::pending::<()>().await;
+                };
+                let _ = tokio::join!(up, down);
+            });
+        }
+    });
+    port
 }
 
 #[cfg(test)]
@@ -161,7 +217,7 @@ mod tests {
         let url = format!("http://rpc.example:{port}/");
         let mut load = Load::at(&url, &at, Address([7; 20])).unwrap();
         load.still = Duration::from_millis(200);
-        let outcome = load.ask().await;
+        let outcome = load.ask(None).await;
         node.abort();
         outcome
     }
@@ -189,7 +245,7 @@ mod tests {
             port: 1,
         };
         let load = Load::at("http://rpc.example:1/", &at, Address([7; 20])).unwrap();
-        assert_eq!(load.ask().await, Outcome::Silent);
+        assert_eq!(load.ask(None).await, Outcome::Silent);
     }
 
     #[test]
@@ -215,7 +271,7 @@ mod tests {
     async fn the_public_rpc_node_sends_enough() {
         let directory = singula::chain::Network::ARBITRUM_SEPOLIA.directory;
         let load = Load::new(&format!("https://{PUBLIC}/rpc"), &public().await, directory);
-        assert_eq!(load.unwrap().ask().await, Outcome::Through);
+        assert_eq!(load.unwrap().ask(None).await, Outcome::Through);
     }
 
     /// The same node behind a network that passes the first 16 KB of a
@@ -225,32 +281,13 @@ mod tests {
     #[ignore = "needs the network"]
     async fn a_network_that_freezes_connections_is_noticed() {
         let node = SocketAddr::new(public().await.ips()[0], 443);
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((device, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (mut from_device, mut to_device) = device.into_split();
-                    let there = tokio::net::TcpStream::connect(node).await.unwrap();
-                    let (from_node, mut to_node) = there.into_split();
-                    let up = tokio::io::copy(&mut from_device, &mut to_node);
-                    let down = async {
-                        let mut first = from_node.take(16 << 10);
-                        let _ = tokio::io::copy(&mut first, &mut to_device).await;
-                        std::future::pending::<()>().await;
-                    };
-                    let _ = tokio::join!(up, down);
-                });
-            }
-        });
+        let port = freezing(node).await;
         let at = Resolved {
             addresses: vec![Ipv4Addr::LOCALHOST],
             port,
         };
         let directory = singula::chain::Network::ARBITRUM_SEPOLIA.directory;
         let load = Load::at(&format!("https://{PUBLIC}:{port}/rpc"), &at, directory).unwrap();
-        assert_eq!(load.ask().await, Outcome::Frozen);
+        assert_eq!(load.ask(None).await, Outcome::Frozen);
     }
 }

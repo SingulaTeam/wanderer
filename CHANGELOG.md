@@ -34,8 +34,20 @@ Needs Control Planes and nodes updated since 2026-12-26.
 - A node that carried no traffic is tried last for 6 hours, on the network it
   failed on, also after disconnecting or restarting the app. With no other
   node, it is still taken.
-- When the route could begin at another node, Wanderer leaves one that carries
-  nothing after about 25 seconds instead of 50.
+- Connecting waits for the node alone: what the day's anonymous proof is made
+  from is read, and the proof made, while the app starts, and kept for the day.
+  Slots added to a subscription work at once.
+- The app asks the RPC node for far less: some forty requests before a
+  connection became ten or so, and the thirty-odd behind the subscription, every
+  half a minute, three.
+- While connecting, Wanderer says what it is waiting for: a node being chosen,
+  its session, which way to the node of how many, the check of the traffic;
+  and, when it starts over, why.
+- The ways to a node — its covers, over raw TCP and over xHTTP — are tried
+  overlapping, before the tunnel goes up, and it goes up on the first that
+  works. Where the likeliest one is blocked this takes a few seconds, and a
+  node that carries nothing is left after about 10 seconds instead of 50 when
+  the route could begin at another.
 - "Disconnect" frees the subscription's connection at once, for this device or
   another. One a device left without a word is free after a minute, and
   Wanderer waits for it.

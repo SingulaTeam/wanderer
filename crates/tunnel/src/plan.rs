@@ -333,6 +333,24 @@ impl GuardPolicy {
         }
     }
 
+    /// This policy with `nodes` reachable too, ahead of what it allows
+    /// already.
+    #[must_use]
+    pub fn admitting(&self, nodes: impl IntoIterator<Item = SocketAddrV4>) -> Self {
+        let mut allowed: Vec<Endpoint> = Vec::new();
+        let nodes = nodes.into_iter().map(Endpoint);
+        for endpoint in nodes.chain(self.allowed.iter().copied()) {
+            if !allowed.contains(&endpoint) {
+                allowed.push(endpoint);
+            }
+        }
+        allowed.truncate(MAX_ALLOWED_ENDPOINTS);
+        Self {
+            allowed,
+            allow_lan: self.allow_lan,
+        }
+    }
+
     /// Checks the policy is one the guard can enforce.
     ///
     /// # Errors
@@ -514,6 +532,11 @@ pub(crate) mod tests {
         };
         assert!(policy("203.0.113.9:443").validate().is_ok());
         assert!(policy("192.168.0.1:22").validate().is_err());
+
+        let node = "198.51.100.4:443".parse().unwrap();
+        let more = policy("203.0.113.9:443").admitting([node, node]);
+        let allowed: Vec<_> = more.allowed.iter().map(|e| e.0.to_string()).collect();
+        assert_eq!(allowed, ["198.51.100.4:443", "203.0.113.9:443"]);
 
         let many = GuardPolicy {
             allowed: vec![Endpoint("203.0.113.9:443".parse().unwrap()); MAX_ALLOWED_ENDPOINTS + 1],

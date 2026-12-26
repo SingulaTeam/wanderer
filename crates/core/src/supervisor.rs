@@ -20,6 +20,10 @@
 //! The wallet signs before the guard goes up, never under it: a wallet may
 //! need the network to sign.
 //!
+//! A node serves a session in several ways: under several covers, over raw TCP
+//! and over xHTTP. Which of them gets through is found before the tunnel goes
+//! up, trying them overlapping (see [`trial`](crate::trial)).
+//!
 //! A lost tunnel is first retried on the same session — another transport,
 //! another cover — since that needs nothing from the Control Plane. Only
 //! when none carries traffic is the session given up and a new one opened,
@@ -105,6 +109,7 @@ use crate::reach::Reach;
 use crate::route::{self, Avoid, Owners, Pick, Wanted};
 use crate::share;
 use crate::transport::{Blocked, Candidate, Choice, Kind, Offer};
+use crate::trial::{self, Runner, Trial};
 
 /// How long the Control Plane has to answer through a new tunnel.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -130,9 +135,12 @@ const PINGS_TO_CHECK: u32 = 2;
 /// How long the ways to a node are tried on one session: the network closes
 /// it a minute after its last ping, and none is sent meanwhile.
 const TRY_WAYS_FOR: Duration = Duration::from_secs(50);
-/// As long as this when the route could begin at another node: a node the
-/// network blocks altogether is not worth every way to it.
-const TRY_WAYS_BEFORE_ANOTHER: Duration = Duration::from_secs(20);
+/// How many ways are tried when the route could begin at another node: a node
+/// the network blocks altogether is not worth every way to it.
+const WAYS_BEFORE_ANOTHER: usize = 4;
+/// How long a lost tunnel's ways are tried again before its session is given
+/// up: a phone takes some seconds to change from one network to another.
+const HOLD_ON_FOR: Duration = Duration::from_secs(20);
 /// How long every slot may be in use before Wanderer stops asking: the
 /// network frees the slot of a device that vanished after a minute.
 const IN_USE_FOR: Duration = Duration::from_secs(90);
@@ -187,7 +195,10 @@ pub enum State {
     /// No tunnel and no guard: traffic flows as without Wanderer.
     Disconnected,
     /// Opening the first session; the guard already holds.
-    Connecting,
+    Connecting {
+        /// What is under way.
+        step: Step,
+    },
     /// The tunnel carries traffic, checked end to end.
     Connected {
         /// The nodes' Star ids, entry first.
@@ -206,6 +217,9 @@ pub enum State {
     Holding {
         /// What went wrong.
         problem: Problem,
+        /// What is under way; none while waiting to try again.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step: Option<Step>,
     },
     /// Asked to disconnect: the guard holds until what is under way ends —
     /// a session being asked for is not dropped midway.
@@ -215,6 +229,41 @@ pub enum State {
     Failed {
         /// What went wrong.
         problem: Problem,
+    },
+}
+
+/// What a connection is waiting for, so that the person sees it move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "at")]
+pub enum Step {
+    /// The wallet's signature, if one is needed, and the guard.
+    Preparing,
+    /// Asking the Control Planes for their nodes, to choose from.
+    Choosing,
+    /// Opening a session at a node.
+    Opening {
+        /// The node's Star id.
+        node: u64,
+        /// Which hop of the route it is, counting from 1.
+        hop: usize,
+        /// How many the route has.
+        hops: usize,
+    },
+    /// Looking for a way through to the entry.
+    Trying {
+        /// The node's Star id.
+        node: u64,
+        /// The way begun last, counting from 1.
+        way: usize,
+        /// How many are to be tried.
+        ways: usize,
+    },
+    /// Seeing whether the tunnel carries traffic.
+    Checking {
+        /// The last hop the tunnel now has, counting from 1.
+        hop: usize,
+        /// How many the route has.
+        hops: usize,
     },
 }
 
@@ -341,16 +390,19 @@ impl Handle {
 
 /// Starts the supervisor; it runs until every [`Handle`] is dropped, and
 /// disconnects then. Tunnels are tried with `load`, if there is one to ask
-/// for, and routes chosen around `failures`.
-pub fn spawn<S, W, E>(
+/// for, the ways to a node in an Xray `runner` starts, and routes chosen
+/// around `failures`.
+pub fn spawn<S, W, E, R>(
     singula: Singula<HttpRpc, S>,
     wallet: Arc<W>,
     reach: Reach,
     daemon: E,
     load: Option<Load>,
     failures: Failures,
+    runner: R,
 ) -> Handle
 where
+    R: Runner,
     S: Store + 'static,
     W: Wallet + 'static,
     E: Engine,
@@ -371,6 +423,7 @@ where
         worked: None,
         blocked: Blocked::default(),
         load,
+        runner,
         failures,
         network: String::new(),
         owners: Owners::default(),
@@ -388,7 +441,7 @@ where
     }
 }
 
-struct Supervisor<S, W, E> {
+struct Supervisor<S, W, E, R> {
     singula: Singula<HttpRpc, S>,
     wallet: Arc<W>,
     reach: Reach,
@@ -404,6 +457,8 @@ struct Supervisor<S, W, E> {
     blocked: Blocked,
     /// What a tunnel is tried with.
     load: Option<Load>,
+    /// Where the ways to a node are tried.
+    runner: R,
     /// The nodes that did not work lately.
     failures: Failures,
     /// The network this device was on when it last chose a route.
@@ -424,6 +479,8 @@ struct Live {
     offer: Offer,
     /// The entry's address.
     node: Ipv4Addr,
+    /// How many hops the route has, those still to open included.
+    hops: usize,
     /// The hops after the entry.
     onward: Vec<Hop>,
     /// The way to the entry that carried traffic last, without the hops
@@ -432,6 +489,14 @@ struct Live {
 }
 
 impl Live {
+    /// The step of seeing whether the hops opened so far carry traffic.
+    fn checking(&self) -> Step {
+        Step::Checking {
+            hop: self.connections.len(),
+            hops: self.hops,
+        }
+    }
+
     /// The Control Plane of the last hop: asked through the whole chain, it
     /// answers only if every hop carries traffic.
     fn exit_control_plane(&self) -> StarId {
@@ -522,7 +587,7 @@ enum Reached {
     Yes,
     /// No way got anything through.
     No,
-    /// None did in the time given; some are left.
+    /// None of those tried did; some are left.
     OutOfTime,
 }
 
@@ -548,7 +613,7 @@ enum Refusal {
     Lasting(Problem),
 }
 
-impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
+impl<S: Store + 'static, W: Wallet + 'static, E: Engine, R: Runner> Supervisor<S, W, E, R> {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         let mut next = commands.recv().await;
         while let Some(command) = next.take() {
@@ -576,7 +641,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     ) -> Option<Command> {
         let guard = self.reach.guard(settings.allow_lan);
         self.notice = None;
-        self.set(State::Connecting);
+        self.set(State::Connecting {
+            step: Step::Preparing,
+        });
 
         if let Err(problem) = self.prepare(&guard).await {
             self.off(State::Failed { problem }).await;
@@ -615,9 +682,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                             tracing::warn!("tunnel lost: {reason}");
                             avoid.extend(live.nodes());
                             self.give_up(live, false, &guard).await;
-                            self.set(State::Holding {
-                                problem: Problem::new(problem::Kind::Lost, reason),
-                            });
+                            self.hold_for(Problem::new(problem::Kind::Lost, reason));
                         }
                         ended @ (Exit::Unacknowledged(_) | Exit::Closed(_)) => {
                             self.ended(&ended, &mut avoid);
@@ -639,7 +704,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                     if problem.kind == problem::Kind::Route && connected_before =>
                 {
                     tracing::warn!("no route now: {}", problem.detail);
-                    self.set(State::Holding { problem });
+                    self.hold_for(problem);
                     let wait = BACKOFF[attempt.min(BACKOFF.len() - 1)];
                     attempt += 1;
                     tokio::select! {
@@ -666,7 +731,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                         in_use_since = None;
                     }
                     avoid.extend(star);
-                    self.set(State::Holding { problem });
+                    self.hold_for(problem);
                     let wait = BACKOFF[attempt.min(BACKOFF.len() - 1)];
                     attempt += 1;
                     tokio::select! {
@@ -722,7 +787,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             }
             _ => return,
         };
-        self.set(State::Holding { problem });
+        self.hold_for(problem);
     }
 
     /// Ends the sessions of a chain this device moves on from, with the guard
@@ -784,6 +849,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         if let Some(network) = failures::network() {
             self.network = network;
         }
+        self.step(Step::Choosing);
         let mut around: Avoid = self
             .failures
             .on(&self.network, singula::UnixTime::now())
@@ -794,17 +860,17 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             route = self.route(settings, &around) => route,
         };
         Ok(match route {
-            Ok((route, try_for)) => self.open(route, try_for, settings, guard).await,
+            Ok((route, elsewhere)) => self.open(route, elsewhere, settings, guard).await,
             Err(refused) => Err(refused),
         })
     }
 
     /// Opens the route's sessions and brings up a tunnel that carries
-    /// their traffic, trying the ways to the entry for `try_for`.
+    /// their traffic; `elsewhere` says the route could begin at another node.
     async fn open(
         &mut self,
         route: Vec<Pick>,
-        try_for: Duration,
+        elsewhere: bool,
         settings: &Settings,
         guard: &GuardPolicy,
     ) -> Result<Live, Refusal> {
@@ -816,6 +882,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
         if let Some(entry) = route.first() {
             options = options.control_plane(entry.cp).node(entry.node);
+            self.step(Step::Opening {
+                node: entry.node.0,
+                hop: 1,
+                hops: route.len(),
+            });
         }
 
         let connection = self
@@ -836,10 +907,16 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             offer: Offer::from(tunnel),
             connections: vec![connection],
             node: address,
+            hops: route.len(),
             onward: Vec::new(),
             entry: None,
         };
-        match self.bring_up(&mut live, try_for, settings, guard).await {
+        let some = if elsewhere {
+            WAYS_BEFORE_ANOTHER
+        } else {
+            usize::MAX
+        };
+        match self.bring_up(&mut live, some, settings, guard).await {
             Ok(Reached::Yes) => self.failures.clear(&self.network, node),
             Ok(Reached::No) => {
                 self.end_entry(live);
@@ -874,8 +951,8 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         Ok(live)
     }
 
-    /// The nodes for the route the person asked for, and how long to try the
-    /// ways to the first.
+    /// The nodes for the route the person asked for, and whether it could
+    /// begin at another.
     ///
     /// Every hop is placed here, a single one too: a session on a right
     /// opens only at the Control Plane its node is connected to, so the node
@@ -886,15 +963,19 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         &self,
         settings: &Settings,
         avoid: &Avoid,
-    ) -> Result<(Vec<Pick>, Duration), Refusal> {
-        // Each hop holds one of the subscription's slots.
-        if settings.route.len() > self.slots().await {
+    ) -> Result<(Vec<Pick>, bool), Refusal> {
+        // Each hop holds one of the subscription's slots. That there is one at
+        // all, opening the session says.
+        let hops = settings.route.len();
+        if hops > 1 && hops > self.slots().await {
             return Err(Refusal::Lasting(Problem::new(
                 problem::Kind::NoFreeSlot,
                 "the route has more hops than the subscription has slots",
             )));
         }
-        let offered = route::survey(&self.singula, &self.owners, &self.reach.stars()).await;
+        // Who runs a node matters only to hops that must not share an operator.
+        let owners = (hops > 1 && !settings.same_operator).then_some(&self.owners);
+        let offered = route::survey(&self.singula, owners, &self.reach.stars()).await;
         if offered.is_empty() {
             return Err(Refusal::Transient {
                 problem: Problem::new(problem::Kind::Offline, "no Control Plane listed its nodes"),
@@ -910,12 +991,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let elsewhere = picks
             .first()
             .is_some_and(|entry| route::begins_elsewhere(&wanted, &offered, avoid, entry.node));
-        let try_for = if elsewhere {
-            TRY_WAYS_BEFORE_ANOTHER
-        } else {
-            TRY_WAYS_FOR
-        };
-        Ok((picks, try_for))
+        Ok((picks, elsewhere))
     }
 
     /// Adds the hop `pick` to the end of the chain, asking for its session
@@ -927,6 +1003,11 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         guard: &GuardPolicy,
         pick: Pick,
     ) -> Result<(), Refusal> {
+        self.step(Step::Opening {
+            node: pick.node.0,
+            hop: live.connections.len() + 1,
+            hops: live.hops,
+        });
         let options = ConnectOptions::new()
             .control_plane(pick.cp)
             .node(pick.node)
@@ -964,6 +1045,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let Some((entry, _)) = live.entry.clone() else {
             return Err(silent(pick.node));
         };
+        self.step(live.checking());
         let plan = live.device_plan(entry, &self.reach, settings);
         if let Err(e) = self.daemon.connect(&plan, &guard.tunnel_only()).await {
             return Err(Refusal::Lasting(Problem::of_daemon(&e)));
@@ -979,13 +1061,33 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
     }
 
-    /// Tries every way to reach the entry, with the hops after it, until one
-    /// carries traffic, or `try_for` has passed; the guard holds if none does.
-    /// No session pings until one does.
+    /// Brings a lost tunnel up again on the same sessions, trying for a while.
+    /// Only the entry may be reached meanwhile: what was on its way through
+    /// the tunnel waits rather than leaving this device directly.
+    async fn bring_back(
+        &mut self,
+        live: &mut Live,
+        settings: &Settings,
+        guard: &GuardPolicy,
+    ) -> Result<Reached, DaemonError> {
+        let began = tokio::time::Instant::now();
+        let guard = guard.tunnel_only();
+        loop {
+            let reached = self.bring_up(live, usize::MAX, settings, &guard).await?;
+            if matches!(reached, Reached::Yes) || began.elapsed() >= HOLD_ON_FOR {
+                return Ok(reached);
+            }
+            tokio::time::sleep(BACKOFF[0]).await;
+        }
+    }
+
+    /// Finds a way to reach the entry, of the `some` likeliest, and brings up
+    /// the tunnel on it, with the hops after it; the guard holds if there is
+    /// none. No session pings until there is.
     async fn bring_up(
         &mut self,
         live: &mut Live,
-        try_for: Duration,
+        some: usize,
         settings: &Settings,
         guard: &GuardPolicy,
     ) -> Result<Reached, DaemonError> {
@@ -994,11 +1096,37 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let mut candidates = live.offer.plans(live.node, settings.transport, self.worked);
         self.blocked.last(&mut candidates);
         let mut reached = Reached::No;
-        for candidate in candidates {
-            if began.elapsed() >= try_for {
+        if candidates.len() > some {
+            candidates.truncate(some);
+            reached = Reached::OutOfTime;
+        }
+        let entry = live.connections.first().map_or(0, |c| c.node().0);
+        match self.trial(entry, &candidates, guard).await? {
+            Some(Trial::Carries(way)) => candidates = vec![candidates.swap_remove(way)],
+            Some(Trial::Nothing { .. }) => {
+                for way in &candidates {
+                    self.blocked.add(way);
+                }
+                self.daemon.hold(guard).await?;
+                return Ok(reached);
+            }
+            None => {}
+        }
+        let ways = candidates.len();
+        for (way, candidate) in (1..).zip(candidates) {
+            if began.elapsed() >= TRY_WAYS_FOR {
                 reached = Reached::OutOfTime;
                 break;
             }
+            self.step(if ways == 1 {
+                live.checking()
+            } else {
+                Step::Trying {
+                    node: entry,
+                    way,
+                    ways,
+                }
+            });
             let Candidate { cover, plan } = &candidate;
             let whole = live.device_plan(plan.clone(), &self.reach, settings);
             match self.daemon.connect(&whole, &guard.tunnel_only()).await {
@@ -1026,6 +1154,49 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
         self.daemon.hold(guard).await?;
         Ok(reached)
+    }
+
+    /// Which of `ways` to `node` carries traffic, found without the tunnel. `None` if
+    /// that cannot be told, and they have to be tried in it, one by one.
+    async fn trial(
+        &mut self,
+        node: u64,
+        ways: &[Candidate],
+        guard: &GuardPolicy,
+    ) -> Result<Option<Trial>, DaemonError> {
+        let (Some(load), true) = (self.load.clone(), ways.len() > 1) else {
+            return Ok(None);
+        };
+        let nodes = ways.iter().map(|way| way.plan.node);
+        self.daemon.hold(&guard.admitting(nodes)).await?;
+        let began = tokio::time::Instant::now();
+        let next = |way| {
+            self.step(Step::Trying {
+                node,
+                way: way + 1,
+                ways: ways.len(),
+            });
+        };
+        let found = match trial::hold(&self.runner, &load, ways, next).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!("cannot try the ways together: {e}");
+                return Ok(None);
+            }
+        };
+        let took = began.elapsed().as_millis();
+        tracing::info!(?found, ways = ways.len(), took, "ways tried");
+        // Not a word from any: the node's fault, or the RPC node's. Where the
+        // guard admits the RPC node, it is asked directly. Where it does not,
+        // a tunnel was lost, and the RPC node answered through it before.
+        if found == (Trial::Nothing { heard: false })
+            && !guard.allowed.is_empty()
+            && load.ask_twice(None).await == load::Outcome::Silent
+        {
+            tracing::warn!("the RPC node does not answer directly either");
+            return Ok(None);
+        }
+        Ok(Some(found))
     }
 
     /// Tells the UI the chain is up.
@@ -1104,10 +1275,8 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             // The session may be fine and only this way blocked: try the
             // others before giving the session up.
             tracing::warn!("{reason}; trying the session's other ways");
-            self.set(State::Holding {
-                problem: Problem::new(problem::Kind::Lost, reason.clone()),
-            });
-            match self.bring_up(live, TRY_WAYS_FOR, settings, guard).await {
+            self.hold_for(Problem::new(problem::Kind::Lost, reason.clone()));
+            match self.bring_back(live, settings, guard).await {
                 Ok(Reached::Yes) => {
                     self.announce(live);
                     failed_checks = 0;
@@ -1139,7 +1308,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     ) -> Option<Command> {
         let guard = self.reach.guard(settings.allow_lan);
         self.notice = None;
-        self.set(State::Connecting);
+        self.set(State::Connecting {
+            step: Step::Preparing,
+        });
         plan.resolver.clone_from(&settings.resolver);
         plan.lan_proxy.clone_from(&settings.lan_proxy);
         if let Err(e) = self.daemon.connect(&plan, &guard.tunnel_only()).await {
@@ -1149,6 +1320,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             .await;
             return commands.recv().await;
         }
+        self.step(Step::Checking { hop: 1, hops: 1 });
         let cps = self.reach.stars();
         if !self.carries(&cps, &settings.resolver).await {
             return self
@@ -1274,7 +1446,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     /// if anyone else, the DNS resolver, answers over a new connection.
     async fn crosses(&self, resolver: &Resolver) -> bool {
         let Some(load) = &self.load else { return true };
-        match self.ask(load).await {
+        match load.ask_twice(None).await {
             load::Outcome::Through => true,
             load::Outcome::Frozen => false,
             load::Outcome::Short => {
@@ -1296,15 +1468,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         let (true, Some(load)) = (due, &self.load) else {
             return false;
         };
-        self.ask(load).await == load::Outcome::Frozen
-    }
-
-    /// Asks for `load`, twice if it freezes: once may be a poor network.
-    async fn ask(&self, load: &Load) -> load::Outcome {
-        match load.ask().await {
-            load::Outcome::Frozen => load.ask().await,
-            outcome => outcome,
-        }
+        load.ask_twice(None).await == load::Outcome::Frozen
     }
 
     fn count(&self, traffic: ipc::Traffic) {
@@ -1320,6 +1484,20 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             tracing::warn!("disconnecting: {e}");
         }
         self.set(state);
+    }
+
+    /// Says that the guard holds because of `problem`.
+    fn hold_for(&self, problem: Problem) {
+        self.set(State::Holding {
+            problem,
+            step: None,
+        });
+    }
+
+    /// Says what the connection under way is waiting for.
+    fn step(&self, step: Step) {
+        self.state
+            .send_if_modified(|current| advance(current, step));
     }
 
     /// Sets the state; while `Disconnecting`, only to where the disconnect
@@ -1376,7 +1554,7 @@ fn replace(current: &mut State, next: State) -> bool {
     let allowed = match (&*current, &next) {
         (_, State::Disconnecting) => matches!(
             current,
-            State::Connecting | State::Connected { .. } | State::Holding { .. }
+            State::Connecting { .. } | State::Connected { .. } | State::Holding { .. }
         ),
         (State::Disconnecting, next) => {
             matches!(next, State::Disconnected | State::Failed { .. })
@@ -1387,6 +1565,17 @@ fn replace(current: &mut State, next: State) -> bool {
         return false;
     }
     *current = next;
+    true
+}
+
+/// Notes `step` in `state`, if a connection is under way in it; whether it
+/// changed.
+fn advance(state: &mut State, step: Step) -> bool {
+    match state {
+        State::Connecting { step: current } if *current != step => *current = step,
+        State::Holding { step: current, .. } if *current != Some(step) => *current = Some(step),
+        _ => return false,
+    }
     true
 }
 
@@ -1494,11 +1683,18 @@ mod tests {
     fn a_disconnect_shows_at_once_and_is_not_undone_by_an_attempt_ending() {
         let holding = || State::Holding {
             problem: Problem::new(problem::Kind::Offline, "x"),
+            step: None,
+        };
+        let connecting = State::Connecting {
+            step: Step::Preparing,
         };
         let mut state = holding();
+        assert!(advance(&mut state, Step::Choosing));
+        assert!(!advance(&mut state, Step::Choosing), "said already");
         assert!(replace(&mut state, State::Disconnecting));
         // The attempt under way ends, in success or not: still disconnecting.
-        assert!(!replace(&mut state, State::Connecting));
+        assert!(!replace(&mut state, connecting));
+        assert!(!advance(&mut state, Step::Choosing));
         assert!(!replace(&mut state, holding()));
         assert_eq!(state, State::Disconnecting);
         assert!(replace(&mut state, State::Disconnected));

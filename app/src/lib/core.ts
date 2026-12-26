@@ -11,12 +11,20 @@ export type NoticeKind = 'pings_lost' | 'shared_credentials' | 'slot_taken' | 't
 /** A notice, and when it happened (unix seconds): shown once, until dismissed. */
 export type Noticed = { kind: NoticeKind; at: number };
 
+/** What a connection is waiting for; see `wanderer_core::supervisor::Step`. */
+export type Step =
+	| { at: 'preparing' }
+	| { at: 'choosing' }
+	| { at: 'opening'; node: number; hop: number; hops: number }
+	| { at: 'trying'; node: number; way: number; ways: number }
+	| { at: 'checking'; hop: number; hops: number };
+
 /** The supervisor's state; see `wanderer_core::supervisor::State`. */
 export type State =
 	| { state: 'disconnected' }
-	| { state: 'connecting' }
+	| { state: 'connecting'; step: Step }
 	| { state: 'connected'; nodes: number[]; transport: Transport; cover: string; notice?: Noticed }
-	| { state: 'holding'; problem: Problem }
+	| { state: 'holding'; problem: Problem; step?: Step }
 	| { state: 'disconnecting' }
 	| { state: 'failed'; problem: Problem };
 

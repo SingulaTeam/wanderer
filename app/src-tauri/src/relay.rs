@@ -4,12 +4,15 @@
 //! desktop it runs as the app's child, with the app's rights — the Xray the
 //! package installs for the daemon; on Android it is a second instance in the
 //! app's process, beside the tunnel's.
+//!
+//! The ways to a node are tried in one more of the same kind ([`Trials`]).
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 
 use singula::StarId;
 use wanderer_core::front::{Entry, relay_config};
+use wanderer_core::trial::{Runner, free_ports};
 
 /// A running relay, stopped when dropped.
 pub(crate) struct Relay {
@@ -22,84 +25,107 @@ impl Relay {
     /// Starts a relay to `fronts`: each Control Plane, the address of its
     /// front, and its REALITY key.
     pub(crate) async fn start(fronts: &[(StarId, SocketAddrV4, String)]) -> Result<Self, String> {
-        let mut entries = Vec::new();
-        for (star, front, public_key) in fronts {
-            entries.push(Entry {
+        let ports = free_ports(fronts.len()).map_err(|e| format!("no free local port: {e}"))?;
+        let entries: Vec<Entry> = fronts
+            .iter()
+            .zip(&ports)
+            .map(|((star, front, public_key), &port)| Entry {
                 star: *star,
-                port: free_port()?,
+                port,
                 front: *front,
                 public_key: public_key.clone(),
-            });
+            })
+            .collect();
+        let config = relay_config(&entries, Trials::BESIDE).to_string();
+        let entries = entries.iter().map(|e| (e.star, e.port)).collect();
+        #[cfg(target_os = "android")]
+        {
+            crate::android::start_relay(&config).await?;
+            Ok(Self { entries })
         }
-        let config = relay_config(&entries, cfg!(target_os = "android")).to_string();
-        let ports = entries.iter().map(|e| (e.star, e.port)).collect();
-        Self::run(&config, ports).await
+        #[cfg(desktop)]
+        Ok(Self {
+            entries,
+            _child: run(&config, ports.first().copied().unwrap_or_default()).await?,
+        })
     }
 
     /// The local port of `star`'s entry, if it has a front.
     pub(crate) fn entry(&self, star: StarId) -> Option<u16> {
         self.entries.get(&star).copied()
     }
+}
 
-    #[cfg(desktop)]
-    async fn run(config: &str, entries: HashMap<StarId, u16>) -> Result<Self, String> {
-        use std::process::Stdio;
-        use tokio::io::AsyncWriteExt as _;
+/// Runs the trials of the ways to a node.
+pub(crate) struct Trials;
 
-        let mut command = tokio::process::Command::new(xray_path());
-        command
-            .args(["run", "-format", "json", "-c", "stdin:"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // no console window
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("cannot run Xray for the relay: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(config.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        // Up once its entries take connections.
-        let first = entries.values().next().copied();
-        for _ in 0..50 {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("the relay's Xray exited ({status})"));
-            }
-            match first {
-                Some(port)
-                    if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-                        .await
-                        .is_err() =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                _ => break,
-            }
-        }
-        Ok(Self {
-            entries,
-            _child: child,
-        })
+#[cfg(desktop)]
+impl Runner for Trials {
+    const BESIDE: bool = false;
+    type Running = tokio::process::Child;
+
+    async fn start(&self, config: &str, ready: u16) -> Result<Self::Running, String> {
+        run(config, ready).await
     }
 
-    #[cfg(target_os = "android")]
-    async fn run(config: &str, entries: HashMap<StarId, u16>) -> Result<Self, String> {
-        crate::android::start_relay(config).await?;
-        Ok(Self { entries })
+    async fn stop(&self, mut running: Self::Running) {
+        running.kill().await.ok();
     }
 }
 
-/// A port on 127.0.0.1 nothing listens on now.
-fn free_port() -> Result<u16, String> {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .map_err(|e| format!("no free local port: {e}"))
+#[cfg(target_os = "android")]
+impl Runner for Trials {
+    const BESIDE: bool = true;
+    type Running = ();
+
+    async fn start(&self, config: &str, _: u16) -> Result<(), String> {
+        crate::android::start_trial(config).await
+    }
+
+    async fn stop(&self, (): ()) {
+        crate::android::stop_trial().await;
+    }
+}
+
+/// Starts Xray as the app's child, on `config`; it runs once it takes
+/// connections at the local port `ready`.
+#[cfg(desktop)]
+async fn run(config: &str, ready: u16) -> Result<tokio::process::Child, String> {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut command = tokio::process::Command::new(xray_path());
+    command
+        .args(["run", "-format", "json", "-c", "stdin:"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // no console window
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run Xray: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(config.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, ready))
+            .await
+            .is_ok()
+        {
+            return Ok(child);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("Xray exited ({status})"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err("Xray does not take connections".into())
 }
 
 /// The Xray the package installs; `WANDERER_XRAY` overrides it for

@@ -18,7 +18,7 @@ use singula::chain::{Chain, ControlPlane, GasOp, HttpRpc, Network, Payment, Toke
 use singula::client::store::FileStore;
 use singula::client::{ControlPlaneClient, Singula};
 use tauri::{AppHandle, Emitter as _, Manager as _};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 #[cfg(desktop)]
 use wanderer_core::daemon::Daemon;
 use wanderer_core::engine::Engine as _;
@@ -32,7 +32,7 @@ use wanderer_core::transport::Choice;
 use wanderer_core::updates::{self, Update};
 use wanderer_tunnel::{LanProxy, Resolver, ipc};
 
-use crate::relay::Relay;
+use crate::relay::{Relay, Trials};
 use crate::wallet::{Pending, WebviewWallet};
 
 /// The RPC node used unless `WANDERER_RPC_URL` names another.
@@ -50,6 +50,12 @@ const DIRECTORY_SETTLE: Duration = Duration::from_secs(20 * 60);
 /// there was no answer.
 const UPDATE_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
 const UPDATE_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// How often the clock is looked at for a new day, whose rights are then
+/// proved ahead.
+const DAY_CHECK: Duration = Duration::from_secs(60);
+/// How long after a failure a connection is prepared for again.
+const PREPARE_RETRY: Duration = Duration::from_secs(30);
 /// The site's downloads: they come through the site itself, so they can be
 /// had where GitHub is blocked.
 const DOWNLOADS: &str = "https://wanderer.singula.network/#download";
@@ -388,6 +394,10 @@ pub(crate) struct Core {
     latest: watch::Sender<Option<Version>>,
     /// Stars' owners, read once for the locations' survey.
     owners: wanderer_core::route::Owners,
+    /// Told when what a connection is prepared from may have changed.
+    ahead: Notify,
+    /// The subscriptions as last read, to notice a change made elsewhere.
+    held: Mutex<Option<Vec<(u64, bool, u8)>>>,
     pub(crate) signatures: Arc<Pending>,
 }
 
@@ -413,6 +423,8 @@ impl Core {
             settings: Mutex::new(settings),
             latest: watch::channel(latest).0,
             owners: wanderer_core::route::Owners::default(),
+            ahead: Notify::new(),
+            held: Mutex::new(None),
             signatures: Arc::default(),
         })
     }
@@ -723,6 +735,7 @@ impl Core {
 
         let wallet = WebviewWallet::new(address, self.app.clone(), Arc::clone(&self.signatures));
         let directory = client.chain().network().directory;
+        let preparing = client.clone();
         let handle = supervisor::spawn(
             client,
             Arc::new(wallet),
@@ -730,8 +743,10 @@ impl Core {
             engine(),
             Load::new(&rpc_url(), &reach.rpc, directory),
             Failures::kept_at(self.data.join("failures.json")),
+            Trials,
         );
         self.forward(&handle);
+        tauri::async_runtime::spawn(Arc::clone(self).get_ahead(preparing, address, handle.state()));
         self.refresh_addresses(&handle, reach.clone());
 
         // Closed while connected, the app left the guard holding; carry on.
@@ -743,6 +758,51 @@ impl Core {
             handle.connect(self.supervisor_settings().await).await;
         }
         *session = Some((address, handle));
+    }
+
+    /// Keeps the wallet's next connection prepared for: the day's rights
+    /// proved, and all they are proved by read, so that pressing the button
+    /// waits for the node alone. Never asks the wallet to sign. Runs until the
+    /// supervisor whose `state` this is stops.
+    async fn get_ahead(
+        self: Arc<Self>,
+        client: Client,
+        address: Address,
+        mut state: watch::Receiver<State>,
+    ) {
+        let wallet = self.wallet(address);
+        let clock = client.chain().deployment().clock;
+        loop {
+            // One more than the route takes: a tunnel brought back at once
+            // finds the slot it had still closing.
+            let slots_wanted = self.settings().await.route.len() + 1;
+            let day = clock.current_epoch();
+            let began = tokio::time::Instant::now();
+            let prepared = client.prepare(&wallet, slots_wanted).await;
+            let failed = prepared.is_err();
+            match prepared {
+                Ok(slots) => {
+                    let took = began.elapsed().as_millis();
+                    tracing::info!(?slots, slots_wanted, took, "prepared to connect");
+                }
+                Err(e) => tracing::warn!("cannot prepare to connect: {e}"),
+            }
+            let new_day = async {
+                // By the wall clock: a phone's timers stand still while it
+                // sleeps.
+                while clock.current_epoch() == day {
+                    tokio::time::sleep(DAY_CHECK).await;
+                }
+                // Not every device at the same moment.
+                tokio::time::sleep(DAY_CHECK.mul_f32(rand::random())).await;
+            };
+            tokio::select! {
+                () = self.ahead.notified() => {}
+                () = new_day => {}
+                () = tokio::time::sleep(PREPARE_RETRY), if failed => {}
+                () = async { while state.changed().await.is_ok() {} } => return,
+            }
+        }
     }
 
     /// Forgets the signed-in wallet and stops its supervisor, disconnecting.
@@ -814,10 +874,19 @@ impl Core {
     pub(crate) async fn account(&self) -> Result<Account, String> {
         let (client, address) = self.signed().await?;
         let chain = client.chain();
-        let subscriptions = chain
-            .subscriptions(address)
-            .await
-            .map_err(|e| e.to_string())?
+        let (subscriptions, ways) =
+            tokio::try_join!(chain.subscriptions(address), chain.offers(address))
+                .map_err(|e| e.to_string())?;
+        // Bought or activated, here or on another device.
+        let held: Vec<_> = subscriptions
+            .iter()
+            .map(|s| (s.token.0, s.active, s.slots))
+            .collect();
+        let before = self.held.lock().await.replace(held.clone());
+        if before.is_some_and(|before| before != held) {
+            self.ahead.notify_one();
+        }
+        let subscriptions = subscriptions
             .into_iter()
             .map(|s| SubscriptionView {
                 token: s.token.0,
@@ -829,59 +898,33 @@ impl Core {
             .collect();
         let mut offers = Vec::new();
         let mut faucet = None;
-        for payment in [PaymentChoice::Usdc, PaymentChoice::Echo] {
-            // None: the contract does not take this token now.
-            let Some(price) = chain
-                .subscription_price(payment.into())
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
+        for way in ways {
+            let payment = match way.payment {
+                Payment::Usdc => PaymentChoice::Usdc,
+                Payment::Echo => PaymentChoice::Echo,
+                _ => continue,
             };
-            let balance = chain
-                .balance(address, payment.into())
-                .await
-                .map_err(|e| e.to_string())?;
-            if payment == PaymentChoice::Usdc {
-                faucet = faucet_amount(chain.deployment().chain_id, balance).map(units);
-            }
-            let mut fees = Vec::new();
-            for k in 1..=singula::client::MAX_SLOTS {
-                fees.push(
-                    chain
-                        .gas_fee(GasOp::Purchase, k)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-            // Only USDC pays the fee alongside the price. In USDC each size
-            // is the contract's own price for it: a promotion may cover a
-            // one-slot discount and not a larger one, so it is not k prices.
-            let (costs, charged): (Vec<u128>, Vec<u128>) = if payment == PaymentChoice::Usdc {
-                let mut costs = Vec::new();
-                for k in 1..=singula::client::MAX_SLOTS {
-                    costs.push(chain.mint_cost(k).await.map_err(|e| e.to_string())?);
-                }
-                (costs, fees.clone())
+            // Only USDC pays the fee alongside the price.
+            let charged = if payment == PaymentChoice::Usdc {
+                faucet = faucet_amount(chain.deployment().chain_id, way.balance).map(units);
+                way.gas_fees.clone()
             } else {
-                let costs = (1..=singula::client::MAX_SLOTS)
-                    .map(|k| price * u128::from(k))
-                    .collect();
-                (costs, Vec::new())
+                Vec::new()
             };
-            let affordable = affordable_slots(balance, &costs, &charged);
+            let affordable = affordable_slots(way.balance, &way.costs, &charged);
             offers.push(PriceView {
                 payment,
-                price: units(costs.first().copied().unwrap_or(price)),
+                price: units(way.costs.first().copied().unwrap_or_default()),
                 affordable_slots: affordable,
-                balance: units(balance),
+                balance: units(way.balance),
                 can_afford: affordable >= 1,
-                totals: costs
+                totals: way
+                    .costs
                     .iter()
                     .zip(0..)
                     .map(|(&cost, i)| units_up(cost + charged.get(i).copied().unwrap_or(0)))
                     .collect(),
-                gas_fees: fees.into_iter().map(units_up).collect(),
+                gas_fees: way.gas_fees.into_iter().map(units_up).collect(),
             });
         }
         Ok(Account {
@@ -995,7 +1038,10 @@ impl Core {
     pub(crate) async fn save_settings(&self, settings: Settings) {
         let settings = settings.normalized();
         write_json(&self.data.join("settings.json"), &settings);
-        *self.settings.lock().await = settings;
+        let before = std::mem::replace(&mut *self.settings.lock().await, settings.clone());
+        if settings.route.len() > before.route.len() {
+            self.ahead.notify_one();
+        }
     }
 
     /// The countries the network can serve now, from every Control Plane's
@@ -1003,7 +1049,8 @@ impl Core {
     /// holds its node.
     pub(crate) async fn locations(&self) -> Result<Locations, String> {
         let (client, reach) = self.ready.lock().await.clone().ok_or("not ready yet")?;
-        let offered = wanderer_core::route::survey(&client, &self.owners, &reach.stars()).await;
+        let offered =
+            wanderer_core::route::survey(&client, Some(&self.owners), &reach.stars()).await;
         if offered.is_empty() {
             return Err("no Control Plane listed its nodes".into());
         }
@@ -1034,7 +1081,7 @@ impl Core {
         let node_count = offered.iter().map(|o| o.node).collect::<HashSet<_>>().len();
         let control_plane_operators = offered
             .iter()
-            .map(|o| o.cp_owner)
+            .filter_map(|o| o.cp_owner)
             .collect::<HashSet<_>>()
             .len();
         Ok(Locations {

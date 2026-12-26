@@ -29,11 +29,12 @@ pub struct Entry {
     pub public_key: String,
 }
 
-/// The socket mark that names the relay's connections where one process runs
-/// the tunnel's Xray too, on Android: only the tunnel's go around the VPN, and
-/// a front may be at the node's own address. `android/xray` knows it by the
+/// The socket mark that names the connections of the relay, and of a
+/// [`trial`](crate::trial), where one process runs the tunnel's Xray too, on
+/// Android: only the tunnel's go around the VPN, and a front may be at the
+/// node's own address. `android/xray` knows it by the
 /// same number and sets it on no socket.
-const RELAY_MARK: u32 = 0x57;
+pub(crate) const RELAY_MARK: u32 = 0x57;
 
 /// The relay's Xray configuration: each entry forwards to its front. `beside`
 /// says whether it runs in one process with the tunnel's.

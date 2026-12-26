@@ -62,6 +62,22 @@ pub(crate) async fn start_relay(config: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Runs a trial of the ways to a node (see `wanderer_core::trial`), in place
+/// of any running.
+pub(crate) async fn start_trial(config: &str) -> Result<(), String> {
+    call::<serde_json::Value>("startTrial", RelayArgs { config })
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Stops the trial.
+pub(crate) async fn stop_trial() {
+    if let Err(e) = call::<serde_json::Value>("stopTrial", ()).await {
+        tracing::warn!("stopping the trial: {e}");
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HoldArgs {
