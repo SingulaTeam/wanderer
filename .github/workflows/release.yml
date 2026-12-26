@@ -5,14 +5,13 @@ name: Release
 # suffix — v0.4.5-rc1 — makes a prerelease, which the websites, reading the
 # latest release, do not offer.
 #
+# Running apps read the version as major.minor.patch. A higher patch is an
+# update that can wait. A higher minor or major is shown as needed: raise one
+# when older versions stop working with the network, and release it days before
+# they do.
+#
 # The packages are built by the same scripts as on a developer's machine,
 # except for Windows, which builds natively here rather than across from Linux.
-#
-# Beside the packages goes update.json, by which a running app learns that a
-# newer version is out, and whether its own still works with the network:
-# older than MINIMUM_VERSION, it asks to be updated. Raise that file in the
-# release that a change of the network makes necessary, and publish it days
-# before the change, while the versions it leaves behind still connect.
 #
 # Nothing is published unless every check in ci.yml passes on the tagged
 # commit, the leak test among them; the packages build meanwhile.
@@ -246,9 +245,5 @@ jobs:
             grep -q -- "$want\$" <<<"$names" || { echo "No package ending in $want." >&2; exit 1; }
           done
           [[ "${#files[@]}" -eq 5 ]] || { echo "Expected 5 packages, found ${#files[@]}." >&2; exit 1; }
-          minimum="$(tr -d '[:space:]' < MINIMUM_VERSION)"
-          [[ "$minimum" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "MINIMUM_VERSION is not a version." >&2; exit 1; }
-          jq -n --arg version "$VERSION" --arg minimum "$minimum" '{$version, $minimum}' > update.json
-          files+=(update.json)
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --title "Wanderer $VERSION" --notes-file notes.md "${flags[@]}"

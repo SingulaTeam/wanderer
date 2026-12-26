@@ -1,38 +1,29 @@
-//! Learning that a newer Wanderer is out, and whether this one still works
-//! with the network.
+//! Learning that a newer Wanderer is out, and whether it must be had.
 //!
-//! Every release carries `update.json`: its version, and the oldest one that
-//! still works. A version alone would not say that: a release may change much
-//! and break nothing. Whether to connect stays the person's choice either
-//! way — a file on a website must not be able to switch the app off.
+//! The version says it by itself: `major.minor.patch`, where a release that
+//! older ones cannot live beside — the network or the protocol moved on —
+//! raises the minor or the major number, and any other only the patch.
+//! Whether to connect stays the person's choice either way: a website must
+//! not be able to switch the app off.
 //!
-//! The file is asked for with nothing that tells one app from another.
+//! The site is told nothing that tells one app from another.
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::LOCATION;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use wanderer_tunnel::Resolver;
 
 use crate::names::{self, Names};
 
-/// The latest release's file; a prerelease is never the latest.
-const LATEST: &str = "https://github.com/SingulaTeam/wanderer/releases/latest/download/update.json";
+/// Leads to the latest release's page, whose address ends with its tag. A
+/// prerelease is never the latest.
+const LATEST: &str = "https://github.com/SingulaTeam/wanderer/releases/latest";
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// Far more than the file takes.
-const MAX_FILE: usize = 4 << 10;
-
-/// What the latest release says.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Published {
-    /// The release's version.
-    pub version: Version,
-    /// The oldest version that still works with the network.
-    pub minimum: Version,
-}
 
 /// A newer version than the one running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,52 +34,60 @@ pub struct Update {
     pub required: bool,
 }
 
-impl Published {
-    /// What it means for an app of version `running`; `None` when there is
-    /// nothing newer.
+impl Update {
+    /// What the release of `latest` means for an app of version `running`;
+    /// `None` when there is nothing newer.
     #[must_use]
-    pub fn update_for(&self, running: &Version) -> Option<Update> {
-        (*running < self.version).then(|| Update {
-            version: self.version.clone(),
-            required: *running < self.minimum,
+    pub fn from(running: &Version, latest: &Version) -> Option<Self> {
+        (running < latest).then(|| Self {
+            version: latest.clone(),
+            required: (running.major, running.minor) != (latest.major, latest.minor),
         })
     }
 }
 
-/// Asks what the latest release is, its host's name looked up through
+/// Asks for the latest release's version, the site's name looked up through
 /// `resolver`.
 ///
 /// # Errors
 ///
-/// Says why there is no answer: the site not reached, or no such file.
-pub async fn published(resolver: &Resolver) -> Result<Published, String> {
-    let client = names::https()
-        .timeout(TIMEOUT)
-        .https_only(true)
-        .dns_resolver(Arc::new(ByNames(Arc::new(Names::new(resolver)))))
-        .build()
-        .map_err(|e| e.to_string())?;
-    fetch(&client, LATEST).await
+/// Says why there is no answer: the site not reached, or no release named.
+pub async fn latest(resolver: &Resolver) -> Result<Version, String> {
+    ask(
+        names::https()
+            .https_only(true)
+            .dns_resolver(Arc::new(ByNames(Arc::new(Names::new(resolver))))),
+        LATEST,
+    )
+    .await
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<Published, String> {
-    let mut response = client
-        .get(url)
+async fn ask(client: reqwest::ClientBuilder, url: &str) -> Result<Version, String> {
+    let response = client
+        .timeout(TIMEOUT)
+        // Where it leads is the answer.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?
+        .head(url)
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?;
-    let mut file = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if file.len() + chunk.len() > MAX_FILE {
-            return Err("the file is too long".into());
-        }
-        file.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&file).map_err(|e| e.to_string())
+    response
+        .headers()
+        .get(LOCATION)
+        .and_then(|to| to.to_str().ok())
+        .and_then(released)
+        .ok_or_else(|| format!("no release named: {}", response.status()))
 }
 
-/// [`Names`] for an HTTP client, which follows a release to another host.
+/// The version of the release whose page is at `page`.
+fn released(page: &str) -> Option<Version> {
+    let (_, tag) = page.split_once("/releases/tag/v")?;
+    Version::parse(tag).ok()
+}
+
+/// [`Names`] for an HTTP client.
 struct ByNames(Arc<Names>);
 
 impl Resolve for ByNames {
@@ -116,77 +115,51 @@ mod tests {
     }
 
     #[test]
-    fn tells_a_needed_update_from_one_that_can_wait() {
-        let latest = Published {
-            version: version("0.10.0"),
-            minimum: version("0.9.0"),
+    fn a_patch_can_wait_and_anything_more_cannot() {
+        let required = |running, latest| {
+            Update::from(&version(running), &version(latest)).map(|update| update.required)
         };
-        let required = |running| {
-            latest
-                .update_for(&version(running))
-                .map(|update| update.required)
-        };
-        assert_eq!(required("0.8.3"), Some(true));
-        assert_eq!(required("0.9.0"), Some(false));
-        assert_eq!(required("0.9.7"), Some(false));
-        assert_eq!(required("0.10.0"), None);
-        assert_eq!(required("0.11.0"), None);
+        assert_eq!(required("0.9.0", "0.9.1"), Some(false));
+        assert_eq!(required("0.9.9", "0.9.10"), Some(false));
+        assert_eq!(required("0.9.5", "0.10.0"), Some(true));
+        assert_eq!(required("0.9.0", "1.0.0"), Some(true));
+        assert_eq!(required("1.0.0", "2.0.1"), Some(true));
+        assert_eq!(required("0.9.0", "0.9.0"), None);
+        assert_eq!(required("0.10.0", "0.9.9"), None, "nothing older");
     }
 
-    #[test]
-    fn asks_nobody_to_update_to_what_they_have() {
-        let wrong = Published {
-            version: version("0.9.0"),
-            minimum: version("1.0.0"),
-        };
-        assert_eq!(wrong.update_for(&version("0.9.0")), None);
-    }
-
-    /// What this repository would publish as its next release.
-    #[test]
-    fn this_version_is_not_older_than_the_minimum() {
-        let minimum = version(include_str!("../../../MINIMUM_VERSION").trim());
-        assert!(minimum <= version(env!("CARGO_PKG_VERSION")));
-    }
-
-    async fn served(status: &'static str, body: String) -> Result<Published, String> {
+    async fn answered(head: &'static str) -> Result<Version, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/update.json", listener.local_addr().unwrap());
+        let url = format!("http://{}/releases/latest", listener.local_addr().unwrap());
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 2048];
-            let _ = stream.read(&mut request).await.unwrap();
-            let head = format!(
-                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
+            let _ = stream.read(&mut [0; 2048]).await.unwrap();
+            let head = format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n");
             stream.write_all(head.as_bytes()).await.unwrap();
-            let _ = stream.write_all(body.as_bytes()).await;
         });
-        fetch(&names::https().build().unwrap(), &url).await
+        ask(names::https(), &url).await
     }
 
     #[tokio::test]
-    async fn reads_the_file_and_nothing_else() {
-        // A later release may say more.
-        let file = r#"{"version":"0.10.0","minimum":"0.9.0","notes":"…"}"#;
-        let read = served("200 OK", file.into()).await.unwrap();
-        assert_eq!(read.version, version("0.10.0"));
-        assert_eq!(read.minimum, version("0.9.0"));
+    async fn reads_the_version_off_where_the_latest_release_is() {
+        let page = "302 Found\r\nlocation: https://github.com/o/r/releases/tag/v0.10.2";
+        assert_eq!(answered(page).await.unwrap(), version("0.10.2"));
 
-        assert!(served("404 Not Found", file.into()).await.is_err());
-        assert!(served("200 OK", "<html>".into()).await.is_err());
-        assert!(served("200 OK", " ".repeat(MAX_FILE + 1)).await.is_err());
+        for other in [
+            // No release yet.
+            "302 Found\r\nlocation: https://github.com/o/r/releases",
+            "302 Found\r\nlocation: https://github.com/o/r/releases/tag/nightly",
+            "200 OK",
+            "404 Not Found",
+        ] {
+            assert!(answered(other).await.is_err(), "{other}");
+        }
     }
 
     #[tokio::test]
     #[ignore = "needs the network"]
-    async fn the_latest_release_can_be_asked() {
-        // A release from before the file is reached all the same.
-        let answered = published(&Resolver::default()).await;
-        assert!(
-            answered.as_ref().is_ok() || answered.as_ref().is_err_and(|e| e.contains("404")),
-            "{answered:?}"
-        );
+    async fn the_site_names_the_latest_release() {
+        let latest = latest(&Resolver::default()).await.unwrap();
+        assert!(latest >= version("0.8.3"), "{latest}");
     }
 }

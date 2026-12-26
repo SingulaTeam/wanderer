@@ -67,7 +67,9 @@ XRAY=target/xray/xray scripts/leak-test/run.sh
   platform's quirk — not a restatement of the code.
 
 Note user-visible changes in [CHANGELOG.md](CHANGELOG.md) under
-*Unreleased*.
+*Unreleased*. Say so when a change keeps older versions from connecting: that
+release raises the minor version, and every app is told it must update. All
+others raise the patch.
 
 ## Pull requests
 

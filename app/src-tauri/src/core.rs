@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use singula::Address;
 use singula::chain::{Chain, ControlPlane, GasOp, HttpRpc, Network, Payment, TokenId, front};
@@ -26,7 +27,7 @@ use wanderer_core::problem::{Kind, Problem};
 use wanderer_core::reach::{ControlPlaneReach, Reach, Resolved};
 use wanderer_core::supervisor::{self, Handle, State};
 use wanderer_core::transport::Choice;
-use wanderer_core::updates::{self, Published, Update};
+use wanderer_core::updates::{self, Update};
 use wanderer_tunnel::{LanProxy, Resolver, ipc};
 
 use crate::relay::Relay;
@@ -381,8 +382,8 @@ pub(crate) struct Core {
     wallet: watch::Sender<Option<Address>>,
     session: Mutex<Option<(Address, Handle)>>,
     settings: Mutex<Settings>,
-    /// What the latest release said, now or on an earlier run.
-    published: watch::Sender<Option<Published>>,
+    /// The latest release, as of now or of an earlier run.
+    latest: watch::Sender<Option<Version>>,
     /// Stars' owners, read once for the locations' survey.
     owners: wanderer_core::route::Owners,
     pub(crate) signatures: Arc<Pending>,
@@ -398,7 +399,7 @@ impl Core {
             .unwrap_or_default()
             .normalized();
         let (readiness, _) = watch::channel(Readiness::Starting);
-        let published = read_json(&data.join("update.json"));
+        let latest = read_json(&data.join("latest-version.json"));
         Arc::new(Self {
             app,
             data,
@@ -408,7 +409,7 @@ impl Core {
             wallet: watch::channel(None).0,
             session: Mutex::new(None),
             settings: Mutex::new(settings),
-            published: watch::channel(published).0,
+            latest: watch::channel(latest).0,
             owners: wanderer_core::route::Owners::default(),
             signatures: Arc::default(),
         })
@@ -454,10 +455,10 @@ impl Core {
     pub(crate) async fn watch_updates(self: Arc<Self>) {
         loop {
             let resolver = self.resolver().await;
-            let next = match updates::published(&resolver).await {
-                Ok(published) => {
-                    write_json(&self.data.join("update.json"), &published);
-                    self.published.send_replace(Some(published));
+            let next = match updates::latest(&resolver).await {
+                Ok(latest) => {
+                    write_json(&self.data.join("latest-version.json"), &latest);
+                    self.latest.send_replace(Some(latest));
                     self.app.emit("core:update", self.update()).ok();
                     UPDATE_CHECK
                 }
@@ -472,8 +473,8 @@ impl Core {
 
     /// The newer version to get, if one is known of.
     pub(crate) fn update(&self) -> Option<Update> {
-        let running = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
-        self.published.borrow().as_ref()?.update_for(&running)
+        let running = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+        Update::from(&running, self.latest.borrow().as_ref()?)
     }
 
     /// Opens the page newer versions are had from, in the browser.
