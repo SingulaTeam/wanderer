@@ -91,9 +91,11 @@ fn xray_accepts_both_transports() {
             for host in [
                 Host::Linux {
                     systemd_resolved: true,
+                    ipv6: true,
                 },
                 Host::Linux {
                     systemd_resolved: false,
+                    ipv6: false,
                 },
                 Host::Android,
             ] {

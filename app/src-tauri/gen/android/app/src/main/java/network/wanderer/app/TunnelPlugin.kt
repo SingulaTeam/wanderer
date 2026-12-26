@@ -11,6 +11,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import network.wanderer.app.vpn.TunnelService
+import network.wanderer.app.xray.Xray
 import java.util.concurrent.Executors
 
 @InvokeArg
@@ -71,9 +72,29 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun startRelay(invoke: Invoke) {
         val args = invoke.parseArgs(RelayArgs::class.java)
+        run(invoke) { Xray.startRelay(args.config) }
+    }
+
+    /**
+     * Tries the ways to a node, in place of any trial running: while the
+     * interface holds, this app is left out of it, and so are its sockets.
+     */
+    @Command
+    fun startTrial(invoke: Invoke) {
+        val args = invoke.parseArgs(RelayArgs::class.java)
+        run(invoke) { Xray.startTrial(args.config) }
+    }
+
+    @Command
+    fun stopTrial(invoke: Invoke) {
+        run(invoke) { Xray.stopTrial() }
+    }
+
+    /** Runs `call` off the main thread; it answers with nothing. */
+    private fun run(invoke: Invoke, call: () -> Unit) {
         calls.execute {
             try {
-                network.wanderer.app.xray.Xray.startRelay(args.config)
+                call()
                 invoke.resolve(JSObject())
             } catch (e: Exception) {
                 invoke.reject(e.message ?: e.toString())

@@ -5,6 +5,8 @@ import { problemOf, type Problem } from './problem';
 import { signing, type Flow } from './signing';
 
 const REFRESH_EVERY_MS = 30_000;
+/** Sooner after a read that failed. */
+const RETRY_AFTER_MS = 5_000;
 const SETTLE_EVERY_MS = 2_000;
 const SETTLE_ATTEMPTS = 15;
 
@@ -12,17 +14,34 @@ export function useAccount(ready: boolean) {
 	const [account, setAccount] = useState<Account | null>(null);
 	const [working, setWorking] = useState<Flow | null>(null);
 	const [error, setError] = useState<Problem | null>(null);
-
-	const refresh = useCallback(() => {
-		core.account().then(setAccount).catch((e) => setError(problemOf(e)));
-	}, []);
+	// Whether the last read failed; what was read before it stays.
+	const [unread, setUnread] = useState(false);
 
 	useEffect(() => {
 		if (!ready) return;
+		let stopped = false;
+		let timer: ReturnType<typeof setTimeout>;
+		const refresh = async () => {
+			let next = REFRESH_EVERY_MS;
+			try {
+				const read = await core.account();
+				if (stopped) return;
+				setAccount(read);
+				setUnread(false);
+			} catch (e) {
+				console.warn('cannot read the account', e);
+				if (stopped) return;
+				setUnread(true);
+				next = RETRY_AFTER_MS;
+			}
+			timer = setTimeout(refresh, next);
+		};
 		refresh();
-		const timer = setInterval(refresh, REFRESH_EVERY_MS);
-		return () => clearInterval(timer);
-	}, [ready, refresh]);
+		return () => {
+			stopped = true;
+			clearTimeout(timer);
+		};
+	}, [ready]);
 
 	// The relay answers once the transaction is sent; the RPC node may show
 	// it a few blocks later. Read until the change is there. Says whether it
@@ -89,5 +108,5 @@ export function useAccount(ready: boolean) {
 		return run('faucet', () => core.faucet(), (a) => a.faucet !== before);
 	};
 
-	return { account, active, current, waiting, working, error, buy, addSlots, activate, faucet };
+	return { account, unread, active, current, waiting, working, error, buy, addSlots, activate, faucet };
 }

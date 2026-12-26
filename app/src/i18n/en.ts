@@ -12,15 +12,39 @@ export const en = {
 	close: 'Close',
 	tryAgain: 'Try again',
 
+	// A newer version.
+	update: 'Update',
+	updateTo: (version: string) => `Update to ${version}`,
+	updateAvailable: (version: string) => `Version ${version} is out`,
+	updateRequired: 'Update required',
+	updateRequiredDetail: 'This version may no longer connect to the network.',
+	updateBlocked: 'This version may no longer connect. Disconnect, then update.',
+
 	// The connection's states.
-	starting: 'Starting…',
+	loading: {
+		signIn: 'Restoring your sign-in…',
+		network: 'Reaching the Singula network…',
+		account: 'Checking your subscription…',
+		locations: 'Loading the list of countries…',
+	},
+	loadingSlow: 'Taking longer than usual. The network here may be slow.',
+	accountUnread: 'Subscription not checked',
+	accountUnreadDetail: 'Could not read it from the network. Trying again every few seconds.',
 	notReady: 'Not ready',
 	notProtected: 'Not protected',
 	notProtectedDetail: 'Traffic leaves this device directly',
-	connecting: 'Connecting…',
 	connectingDetail: 'Nothing leaves this device meanwhile',
+	step: {
+		preparing: 'Getting ready…',
+		choosing: 'Choosing a node…',
+		opening: (node: number, hop: number, hops: number) =>
+			hops > 1 ? `Hop ${hop} of ${hops}: opening a session at node\u00a0${node}…` : `Opening a session at node\u00a0${node}…`,
+		trying: (node: number, way: number, ways: number) => `Finding a way to node\u00a0${node}: ${way} of ${ways}…`,
+		checking: (hop: number, hops: number) =>
+			hops > 1 ? `Hop ${hop} of ${hops}: checking that traffic gets through…` : 'Checking that traffic gets through…',
+		waiting: 'Trying again in a moment…',
+	},
 	protected: 'Protected',
-	reconnecting: 'Reconnecting',
 	reconnectingDetail: 'Nothing leaves this device until the tunnel is back. No need to do anything.',
 	disconnecting: 'Disconnecting…',
 	disconnectingDetail: 'Finishing the request under way. Until it ends, the kill switch holds traffic.',
@@ -38,6 +62,8 @@ export const en = {
 	down: 'Down',
 	up: 'Up',
 	star: (id: number) => `Star #${id}`,
+	anotherNode: 'Another node',
+	anotherRoute: 'Other nodes',
 
 	// Where to connect.
 	location: 'Location',
@@ -203,7 +229,8 @@ export const en = {
 		offline: (_: string | null) => 'The network could not be reached. Check the connection and try again.',
 		no_subscription: (_: string | null) =>
 			'This wallet has no subscription for the whole of today: none yet, not activated, or ending today. Buy, activate or renew one.',
-		all_sessions_in_use: (_: string | null) => 'Your other devices are using every connection of your subscription.',
+		all_sessions_in_use: (_: string | null) => 'Your other devices are using every connection of your subscription. One that was closed or lost its network frees up within a minute.',
+		too_many_in_a_row: (_: string | null) => 'Too many connections in a row. The next one opens within a minute.',
 		no_free_slot: (_: string | null) =>
 			'Each hop of the route needs a connection of your subscription, and it has fewer. Shorten the route or add a connection.',
 		gas_budget: (when: string | null) =>

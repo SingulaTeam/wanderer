@@ -8,6 +8,7 @@ export type ProblemKind =
 	| 'offline'
 	| 'no_subscription'
 	| 'all_sessions_in_use'
+	| 'too_many_in_a_row'
 	| 'no_free_slot'
 	| 'gas_budget'
 	| 'relay_busy'

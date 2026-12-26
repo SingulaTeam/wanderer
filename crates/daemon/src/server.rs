@@ -174,8 +174,6 @@ async fn abandon(engine: Arc<Mutex<Engine>>, id: u64, grace: Duration) {
 
 async fn handle(engine: &Mutex<Engine>, request: Request, id: u64) -> Reply {
     match request {
-        // Needs nothing of the engine's, so it does not wait on a connect.
-        Request::Resolve { host } => resolve(engine, &host).await,
         Request::Status => Reply::Ok(engine.lock().await.status()),
         Request::Connect { plan, guard } => {
             let mut engine = engine.lock().await;
@@ -188,21 +186,5 @@ async fn handle(engine: &Mutex<Engine>, request: Request, id: u64) -> Reply {
             engine.hold(&guard).await
         }
         Request::Disconnect => engine.lock().await.disconnect().await,
-    }
-}
-
-async fn resolve(engine: &Mutex<Engine>, host: &str) -> Reply {
-    let failed = |message: String| async move {
-        Reply::Error {
-            message,
-            status: engine.lock().await.status(),
-        }
-    };
-    if !wanderer_tunnel::plan::is_host_name(host) {
-        return failed("invalid host name".into()).await;
-    }
-    match crate::resolve::resolve(host).await {
-        Ok(addresses) => Reply::Resolved { addresses },
-        Err(e) => failed(format!("cannot resolve {host}: {e}")).await,
     }
 }

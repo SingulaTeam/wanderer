@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tauri::State;
 use wanderer_core::problem::Problem;
 use wanderer_core::supervisor;
+use wanderer_core::updates::Update;
 
 use crate::core::{Account, Core, Locations, Readiness, Settings};
 
@@ -23,9 +24,19 @@ pub(crate) fn readiness(core: Shared<'_>) -> Readiness {
 /// Tries again to get ready, after the person started the service, say.
 #[tauri::command]
 pub(crate) fn retry(core: Shared<'_>) {
-    if core.readiness() != Readiness::Yes {
-        core.start();
-    }
+    core.retry();
+}
+
+/// The newer version to get, if one is known of.
+#[tauri::command]
+pub(crate) fn update(core: Shared<'_>) -> Option<Update> {
+    core.update()
+}
+
+/// Opens the page newer versions are had from.
+#[tauri::command]
+pub(crate) fn open_downloads(core: Shared<'_>) -> Result<(), String> {
+    core.open_downloads()
 }
 
 #[tauri::command]
@@ -47,6 +58,12 @@ pub(crate) async fn save_settings(core: Shared<'_>, settings: Settings) -> Resul
 #[tauri::command]
 pub(crate) async fn connect(core: Shared<'_>) -> Result<(), String> {
     core.connect().await
+}
+
+/// Moves the connection to another node of the same route.
+#[tauri::command]
+pub(crate) async fn another_node(core: Shared<'_>) -> Result<(), String> {
+    core.another_node().await
 }
 
 /// Brings up a connection someone shared, from its link.

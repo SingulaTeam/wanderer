@@ -1,14 +1,14 @@
-"""The test's whole internet, on one address.
+"""The test's whole internet, on one address, and an IPv6 one.
 
-- http://ADDR:8080/ answers with the address the request came from, so a probe
+- http://ADDR:8080/ and http://[ADDR6]:8080/ answer with the address the request came from, so a probe
   can tell a request that went through the tunnel (it comes from the node)
   from one that did not (it comes from the client).
 - ADDR:8443 is a TLS 1.3 server for REALITY to borrow its handshake from, as
   a real node borrows a real site's.
-- DNS_ADDR:53 answers every A query with ADDR, as the public resolver the
-  daemon asks for a node's name.
+- DNS_ADDR:53 answers every A query with ADDR, as the public resolver
+  Xray asks through the tunnel.
 
-Usage: python3 -I internet.py ADDR CERT KEY DNS_ADDR
+Usage: python3 -I internet.py ADDR ADDR6 CERT KEY DNS_ADDR
 """
 
 import http.server
@@ -35,6 +35,10 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+
 def dns(listen, answer):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind((listen, 53))
@@ -50,9 +54,10 @@ def dns(listen, answer):
 
 
 def main():
-    addr, cert, key, dns_addr = sys.argv[1:5]
+    addr, addr6, cert, key, dns_addr = sys.argv[1:6]
     threading.Thread(target=dns, args=(dns_addr, addr), daemon=True).start()
     plain = Server((addr, 8080), Echo)
+    plain6 = Server6((addr6, 8080), Echo)
 
     tls = Server((addr, 8443), Echo)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -62,6 +67,7 @@ def main():
     tls.socket = context.wrap_socket(tls.socket, server_side=True)
 
     threading.Thread(target=tls.serve_forever, daemon=True).start()
+    threading.Thread(target=plain6.serve_forever, daemon=True).start()
     plain.serve_forever()
 
 

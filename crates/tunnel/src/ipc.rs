@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::plan::{GuardPolicy, TunnelPlan};
 
 /// Bumped on any change the other side cannot read.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Where the daemon listens: a Unix socket on Linux, a named pipe on
 /// Windows.
@@ -60,17 +60,6 @@ pub enum Request {
     /// Stop Xray and remove the guard: traffic flows as it would without
     /// Wanderer.
     Disconnect,
-    /// Resolve a node's name to IPv4 addresses, past the guard.
-    ///
-    /// A node may publish a name instead of an address, and the app learns
-    /// it when the guard already blocks DNS. The daemon's own queries are the
-    /// one kind the guard lets out (see [`guard::RESOLVER_MARK`]).
-    ///
-    /// [`guard::RESOLVER_MARK`]: crate::guard::RESOLVER_MARK
-    Resolve {
-        /// The name.
-        host: String,
-    },
 }
 
 /// The daemon's answer to one request.
@@ -79,11 +68,6 @@ pub enum Request {
 pub enum Reply {
     /// Done; the state after it.
     Ok(Status),
-    /// The answer to [`Request::Resolve`].
-    Resolved {
-        /// Its IPv4 addresses; empty when the name has none.
-        addresses: Vec<std::net::Ipv4Addr>,
-    },
     /// Not done; the state is what it was before the request, apart from a
     /// failed Xray start, after which the daemon holds.
     Error {
@@ -174,7 +158,7 @@ mod tests {
         });
         assert_eq!(
             serde_json::to_string(&reply).unwrap(),
-            r#"{"reply":"ok","version":3,"state":"holding","traffic":{"up":1,"down":2},"xray_exit":null}"#
+            r#"{"reply":"ok","version":4,"state":"holding","traffic":{"up":1,"down":2},"xray_exit":null}"#
         );
     }
 }

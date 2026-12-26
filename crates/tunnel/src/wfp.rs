@@ -4,13 +4,14 @@
 //! plain list the daemon turns into filters, so the rules can be read and
 //! tested anywhere. The daemon adds them in one WFP transaction, in a sublayer
 //! of its own, at the layers where a connection — or a UDP flow's first
-//! packet — is authorised to leave.
+//! packet — is authorised to leave, and for IPv6 also where one from outside is
+//! accepted: a machine's IPv6 address is reachable from anywhere, and the
+//! replies would leave beside the tunnel.
 //!
 //! Within the sublayer the filter with the highest weight that matches
 //! decides. The guard lets out the TUN, the node, the endpoints the app needs
-//! to reconnect, DHCP, the daemon's own DNS queries for node names and the
-//! local network if allowed; DNS to anything else and the rest of IPv4 are
-//! blocked, IPv6 entirely, because it is not tunnelled yet.
+//! to reconnect, DHCP and the local network if allowed; DNS outside the TUN and
+//! the rest of IPv4 are blocked, and IPv6 anywhere but through the TUN.
 //!
 //! The filters outlive the daemon: if it dies while connected the machine
 //! stays offline rather than leaking, until the daemon starts again and
@@ -29,13 +30,15 @@ pub enum Action {
     Block,
 }
 
-/// Which address family a filter's layer is for.
+/// Where in the system a filter decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    /// IPv4.
-    V4,
-    /// IPv6.
-    V6,
+pub enum Layer {
+    /// An IPv4 connection leaving.
+    ConnectV4,
+    /// An IPv6 connection leaving.
+    ConnectV6,
+    /// An IPv6 connection coming in.
+    AcceptV6,
 }
 
 /// One condition; a filter matches when all of its conditions do.
@@ -45,8 +48,6 @@ pub enum Condition {
     Loopback,
     /// Traffic out of the TUN interface.
     Tun,
-    /// Traffic from the daemon's own process.
-    Daemon,
     /// To an address in this network.
     RemoteNetwork {
         /// Its address.
@@ -69,6 +70,8 @@ pub enum Protocol {
     Tcp,
     /// UDP, 17.
     Udp,
+    /// `ICMPv6`, 58.
+    Icmpv6,
 }
 
 impl Protocol {
@@ -78,6 +81,7 @@ impl Protocol {
         match self {
             Self::Tcp => 6,
             Self::Udp => 17,
+            Self::Icmpv6 => 58,
         }
     }
 }
@@ -87,8 +91,8 @@ impl Protocol {
 pub struct Filter {
     /// A short description, for anyone listing the system's filters.
     pub name: &'static str,
-    /// The layer's family.
-    pub family: Family,
+    /// Where it decides.
+    pub layer: Layer,
     /// Higher weights are matched first.
     pub weight: u8,
     /// Permit or block.
@@ -114,48 +118,37 @@ const LAN: [(Ipv4Addr, u8); 5] = [
 #[must_use]
 pub fn filters(policy: &GuardPolicy, node: Option<SocketAddrV4>, tun: bool) -> Vec<Filter> {
     let mut out = Vec::new();
-    let mut add = |name, family, weight, action, conditions| {
+    let mut add = |name, layer, weight, action, conditions| {
         out.push(Filter {
             name,
-            family,
+            layer,
             weight,
             action,
             conditions,
         });
     };
 
-    for family in [Family::V4, Family::V6] {
+    for layer in [Layer::ConnectV4, Layer::ConnectV6, Layer::AcceptV6] {
         add(
             "loopback",
-            family,
+            layer,
             15,
             Action::Permit,
             vec![Condition::Loopback],
         );
+        if tun {
+            add(
+                "the tunnel",
+                layer,
+                14,
+                Action::Permit,
+                vec![Condition::Tun],
+            );
+        }
     }
-    if tun {
-        add(
-            "the tunnel",
-            Family::V4,
-            14,
-            Action::Permit,
-            vec![Condition::Tun],
-        );
-    }
-    add(
-        "the daemon resolving node names",
-        Family::V4,
-        13,
-        Action::Permit,
-        vec![
-            Condition::Daemon,
-            Condition::Protocol(Protocol::Udp),
-            Condition::RemotePort(53),
-        ],
-    );
     add(
         "DHCP",
-        Family::V4,
+        Layer::ConnectV4,
         12,
         Action::Permit,
         vec![
@@ -171,7 +164,7 @@ pub fn filters(policy: &GuardPolicy, node: Option<SocketAddrV4>, tun: bool) -> V
     for endpoint in allowed {
         add(
             "the node, or an endpoint needed to reconnect",
-            Family::V4,
+            Layer::ConnectV4,
             11,
             Action::Permit,
             vec![
@@ -190,7 +183,7 @@ pub fn filters(policy: &GuardPolicy, node: Option<SocketAddrV4>, tun: bool) -> V
     for protocol in [Protocol::Tcp, Protocol::Udp] {
         add(
             "DNS outside the tunnel",
-            Family::V4,
+            Layer::ConnectV4,
             10,
             Action::Block,
             vec![Condition::Protocol(protocol), Condition::RemotePort(53)],
@@ -200,7 +193,7 @@ pub fn filters(policy: &GuardPolicy, node: Option<SocketAddrV4>, tun: bool) -> V
         for (address, prefix) in LAN {
             add(
                 "the local network",
-                Family::V4,
+                Layer::ConnectV4,
                 9,
                 Action::Permit,
                 vec![Condition::RemoteNetwork { address, prefix }],
@@ -208,15 +201,39 @@ pub fn filters(policy: &GuardPolicy, node: Option<SocketAddrV4>, tun: bool) -> V
         }
     }
 
-    add("everything else", Family::V4, 0, Action::Block, Vec::new());
     add(
-        "IPv6, not tunnelled",
-        Family::V6,
+        "everything else",
+        Layer::ConnectV4,
         0,
         Action::Block,
         Vec::new(),
     );
+    out.extend(ipv6_outside());
     out
+}
+
+/// What IPv6 may do beside the tunnel: nothing, but for the link's own
+/// housekeeping. Neighbours and routers announce themselves in it; without it
+/// the machine would lose its IPv6 for a while after a disconnect.
+fn ipv6_outside() -> [Filter; 3] {
+    let block = |layer| Filter {
+        name: "IPv6 outside the tunnel",
+        layer,
+        weight: 0,
+        action: Action::Block,
+        conditions: Vec::new(),
+    };
+    [
+        Filter {
+            name: "IPv6 housekeeping on the link",
+            layer: Layer::AcceptV6,
+            weight: 12,
+            action: Action::Permit,
+            conditions: vec![Condition::Protocol(Protocol::Icmpv6)],
+        },
+        block(Layer::ConnectV6),
+        block(Layer::AcceptV6),
+    ]
 }
 
 #[cfg(test)]
@@ -242,8 +259,17 @@ mod tests {
         assert_eq!(rest.len(), 1);
         assert_eq!((rest[0].action, rest[0].weight), (Action::Block, 0));
         assert_eq!(rest[0].conditions, Vec::new());
-        let v6 = named(&fs, "IPv6, not tunnelled");
-        assert_eq!((v6[0].family, v6[0].action), (Family::V6, Action::Block));
+        let v6: Vec<_> = named(&fs, "IPv6 outside the tunnel")
+            .iter()
+            .map(|f| (f.layer, f.action, f.weight, f.conditions.len()))
+            .collect();
+        assert_eq!(
+            v6,
+            [
+                (Layer::ConnectV6, Action::Block, 0, 0),
+                (Layer::AcceptV6, Action::Block, 0, 0)
+            ]
+        );
     }
 
     #[test]
@@ -266,9 +292,12 @@ mod tests {
             named(&filters(&policy(false), None, false), "the tunnel"),
             Vec::<&Filter>::new()
         );
+        let fs = filters(&policy(false), None, true);
+        let layers: Vec<_> = named(&fs, "the tunnel").iter().map(|f| f.layer).collect();
         assert_eq!(
-            named(&filters(&policy(false), None, true), "the tunnel").len(),
-            1
+            layers,
+            [Layer::ConnectV4, Layer::ConnectV6, Layer::AcceptV6],
+            "IPv6 goes through it too"
         );
     }
 
@@ -278,7 +307,6 @@ mod tests {
         let weight = |name| named(&fs, name)[0].weight;
         assert!(weight("DNS outside the tunnel") > weight("the local network"));
         assert!(weight("the tunnel") > weight("DNS outside the tunnel"));
-        assert!(weight("the daemon resolving node names") > weight("DNS outside the tunnel"));
         assert_eq!(
             named(&filters(&policy(false), None, true), "the local network"),
             Vec::<&Filter>::new()

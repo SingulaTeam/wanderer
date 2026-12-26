@@ -11,9 +11,8 @@ use serde::{Deserialize, Serialize};
 /// How to reach one session's node, or a chain of them.
 ///
 /// Built by the app from the sessions' tunnel settings once it has chosen a
-/// cover, a server name and a transport. Nodes are IPv4 addresses: the app
-/// resolves names itself, before the guard is up, because the guard admits
-/// addresses, not names.
+/// cover, a server name and a transport. Nodes are IPv4 addresses, as they
+/// give them in their sessions' settings.
 ///
 /// The first node is the one the machine connects to, and the only one the
 /// guard admits. Each [`onward`](Self::onward) hop is reached through the
@@ -323,6 +322,35 @@ impl Reality {
 }
 
 impl GuardPolicy {
+    /// The policy while a tunnel is up, or coming up: nothing the app needs
+    /// is reachable outside it. If the tunnel breaks, what was on its way
+    /// through waits rather than leaving this device directly.
+    #[must_use]
+    pub fn tunnel_only(&self) -> Self {
+        Self {
+            allowed: Vec::new(),
+            allow_lan: self.allow_lan,
+        }
+    }
+
+    /// This policy with `nodes` reachable too, ahead of what it allows
+    /// already.
+    #[must_use]
+    pub fn admitting(&self, nodes: impl IntoIterator<Item = SocketAddrV4>) -> Self {
+        let mut allowed: Vec<Endpoint> = Vec::new();
+        let nodes = nodes.into_iter().map(Endpoint);
+        for endpoint in nodes.chain(self.allowed.iter().copied()) {
+            if !allowed.contains(&endpoint) {
+                allowed.push(endpoint);
+            }
+        }
+        allowed.truncate(MAX_ALLOWED_ENDPOINTS);
+        Self {
+            allowed,
+            allow_lan: self.allow_lan,
+        }
+    }
+
     /// Checks the policy is one the guard can enforce.
     ///
     /// # Errors
@@ -504,6 +532,11 @@ pub(crate) mod tests {
         };
         assert!(policy("203.0.113.9:443").validate().is_ok());
         assert!(policy("192.168.0.1:22").validate().is_err());
+
+        let node = "198.51.100.4:443".parse().unwrap();
+        let more = policy("203.0.113.9:443").admitting([node, node]);
+        let allowed: Vec<_> = more.allowed.iter().map(|e| e.0.to_string()).collect();
+        assert_eq!(allowed, ["198.51.100.4:443", "203.0.113.9:443"]);
 
         let many = GuardPolicy {
             allowed: vec![Endpoint("203.0.113.9:443".parse().unwrap()); MAX_ALLOWED_ENDPOINTS + 1],

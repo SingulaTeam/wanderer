@@ -1,7 +1,7 @@
 //! Starting the core and driving it for the UI.
 //!
-//! At start-up the app resolves the RPC node and every Control Plane while
-//! nothing blocks DNS, reads the chain, and loads the prover. Once a wallet
+//! At start-up the app resolves the RPC node, and the Control Planes whose
+//! addresses it has not kept, while nothing blocks DNS, reads the chain, and loads the prover. Once a wallet
 //! signs in, a supervisor runs for it; its state and traffic are forwarded to
 //! the webview as `core:state` and `core:traffic`.
 
@@ -11,23 +11,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use singula::Address;
-use singula::chain::{Chain, GasOp, HttpRpc, Network, Payment, TokenId, front};
+use singula::chain::{Chain, ControlPlane, GasOp, HttpRpc, Network, Payment, TokenId, front};
 use singula::client::store::FileStore;
-use singula::client::{Access, ControlPlaneClient, Singula};
+use singula::client::{ControlPlaneClient, Singula};
 use tauri::{AppHandle, Emitter as _, Manager as _};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 #[cfg(desktop)]
 use wanderer_core::daemon::Daemon;
 use wanderer_core::engine::Engine as _;
+use wanderer_core::failures::Failures;
+use wanderer_core::load::Load;
+use wanderer_core::names::Names;
 use wanderer_core::problem::{Kind, Problem};
 use wanderer_core::reach::{ControlPlaneReach, Reach, Resolved};
 use wanderer_core::supervisor::{self, Handle, State};
 use wanderer_core::transport::Choice;
+use wanderer_core::updates::{self, Update};
 use wanderer_tunnel::{LanProxy, Resolver, ipc};
 
-use crate::relay::Relay;
+use crate::relay::{Relay, Trials};
 use crate::wallet::{Pending, WebviewWallet};
 
 /// The RPC node used unless `WANDERER_RPC_URL` names another.
@@ -40,6 +45,20 @@ const DIRECTORY_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// every Control Plane has restarted on the new contracts by then (each
 /// notices within 10 minutes and restarts within 10 more).
 const DIRECTORY_SETTLE: Duration = Duration::from_secs(20 * 60);
+
+/// How often a running app asks for a newer version, and how soon again when
+/// there was no answer.
+const UPDATE_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
+const UPDATE_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// How often the clock is looked at for a new day, whose rights are then
+/// proved ahead.
+const DAY_CHECK: Duration = Duration::from_secs(60);
+/// How long after a failure a connection is prepared for again.
+const PREPARE_RETRY: Duration = Duration::from_secs(30);
+/// The site's downloads: they come through the site itself, so they can be
+/// had where GitHub is blocked.
+const DOWNLOADS: &str = "https://wanderer.singula.network/#download";
 
 /// The settings the person can change.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -366,10 +385,19 @@ pub(crate) struct Core {
     ready: Mutex<Option<(Client, Reach)>>,
     /// The relay to Control Planes' fronts, kept for the app's life.
     relay: Mutex<Option<Relay>>,
+    /// The signed-in wallet, from the moment it signs in: its supervisor
+    /// comes once the core is ready.
+    wallet: watch::Sender<Option<Address>>,
     session: Mutex<Option<(Address, Handle)>>,
     settings: Mutex<Settings>,
+    /// The latest release, as of now or of an earlier run.
+    latest: watch::Sender<Option<Version>>,
     /// Stars' owners, read once for the locations' survey.
     owners: wanderer_core::route::Owners,
+    /// Told when what a connection is prepared from may have changed.
+    ahead: Notify,
+    /// The subscriptions as last read, to notice a change made elsewhere.
+    held: Mutex<Option<Vec<(u64, bool, u8)>>>,
     pub(crate) signatures: Arc<Pending>,
 }
 
@@ -383,15 +411,20 @@ impl Core {
             .unwrap_or_default()
             .normalized();
         let (readiness, _) = watch::channel(Readiness::Starting);
+        let latest = read_json(&data.join("latest-version.json"));
         Arc::new(Self {
             app,
             data,
             readiness,
             ready: Mutex::new(None),
             relay: Mutex::new(None),
+            wallet: watch::channel(None).0,
             session: Mutex::new(None),
             settings: Mutex::new(settings),
+            latest: watch::channel(latest).0,
             owners: wanderer_core::route::Owners::default(),
+            ahead: Notify::new(),
+            held: Mutex::new(None),
             signatures: Arc::default(),
         })
     }
@@ -411,9 +444,72 @@ impl Core {
                     Readiness::No { reason }
                 }
             };
-            core.app.emit("core:readiness", &readiness).ok();
-            core.readiness.send_replace(readiness);
+            core.set_readiness(&readiness);
         });
+    }
+
+    /// Tries again to get ready, unless it is ready or trying already.
+    pub(crate) fn retry(self: &Arc<Self>) {
+        if matches!(self.readiness(), Readiness::No { .. }) {
+            self.set_readiness(&Readiness::Starting);
+            self.start();
+        }
+    }
+
+    /// Kept before it is told: a webview that asks after missing the event
+    /// must not get the old answer.
+    fn set_readiness(&self, readiness: &Readiness) {
+        self.readiness.send_replace(readiness.clone());
+        self.app.emit("core:readiness", readiness).ok();
+    }
+
+    /// Asks at once, and then every `UPDATE_CHECK`, whether a newer version
+    /// is out; `core:update` says when there is an answer. While the tunnel
+    /// is up it is asked through the tunnel, as everything is.
+    pub(crate) async fn watch_updates(self: Arc<Self>) {
+        loop {
+            let resolver = self.resolver().await;
+            let next = match updates::latest(&resolver).await {
+                Ok(latest) => {
+                    write_json(&self.data.join("latest-version.json"), &latest);
+                    self.latest.send_replace(Some(latest));
+                    self.app.emit("core:update", self.update()).ok();
+                    UPDATE_CHECK
+                }
+                Err(e) => {
+                    tracing::info!("cannot tell whether a newer version is out: {e}");
+                    UPDATE_RETRY
+                }
+            };
+            tokio::time::sleep(next).await;
+        }
+    }
+
+    /// The newer version to get, if one is known of.
+    pub(crate) fn update(&self) -> Option<Update> {
+        let running = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+        Update::from(&running, self.latest.borrow().as_ref()?)
+    }
+
+    /// Opens the page newer versions are had from, in the browser.
+    pub(crate) fn open_downloads(&self) -> Result<(), String> {
+        #[allow(
+            deprecated,
+            reason = "the opener plugin would be one more for one call"
+        )]
+        tauri_plugin_shell::ShellExt::shell(&self.app)
+            .open(DOWNLOADS, None)
+            .map_err(|e| format!("cannot open the browser: {e}"))
+    }
+
+    /// The DNS resolver in the settings, or the default one.
+    async fn resolver(&self) -> Resolver {
+        self.settings()
+            .await
+            .dns
+            .as_deref()
+            .and_then(Resolver::parse)
+            .unwrap_or_default()
     }
 
     /// Reads the contract directory every `DIRECTORY_REFRESH` and, when a
@@ -486,15 +582,16 @@ impl Core {
         // one part the person must install.
         engine().status().await.map_err(|e| e.to_string())?;
 
-        let url = std::env::var("WANDERER_RPC_URL").unwrap_or_else(|_| DEFAULT_RPC.to_owned());
+        let url = rpc_url();
         let parsed = tauri::Url::parse(&url).map_err(|e| format!("RPC URL: {e}"))?;
         let host = parsed.host_str().unwrap_or_default().to_owned();
         let port = parsed.port_or_known_default().unwrap_or(443);
         let cached: Option<Reach> = read_json(&self.data.join("reach.json"));
 
+        let names = Names::new(&self.resolver().await);
         // Names resolve only while no guard holds; when the app starts under
         // one — it was closed while connected — the last addresses stand in.
-        let rpc_at = match Resolved::lookup(&host, port).await {
+        let rpc_at = match Resolved::lookup(&names, &host, port).await {
             Ok(r) => r,
             Err(e) => cached
                 .as_ref()
@@ -509,17 +606,49 @@ impl Core {
             .control_planes()
             .await
             .map_err(|e| format!("cannot list Control Planes: {e}"))?;
-        let mut reached = Reach::control_planes(&control_planes).await;
+        let known = cached.map(|c| c.control_planes).unwrap_or_default();
+        let mut reached = Reach::control_planes(&control_planes, &known, &names).await;
         if reached.is_empty() {
-            reached = cached.map(|c| c.control_planes).unwrap_or_default();
+            reached.clone_from(&known);
         }
 
         let store = FileStore::new(self.data.join("singula")).map_err(|e| e.to_string())?;
-        let relay = self.start_relay(&reached).await;
         let client = Singula::new(chain, store);
-        // Every Control Plane at once: each choice waits on a timeout.
+        let (mut relay, answered) = self.reach_all(&client, &control_planes, &reached).await;
+        if !answered && !known.is_empty() {
+            // Perhaps they moved since the addresses were kept.
+            let fresh = Reach::control_planes(&control_planes, &[], &names).await;
+            if !fresh.is_empty() && fresh != reached {
+                reached = fresh;
+                (relay, _) = self.reach_all(&client, &control_planes, &reached).await;
+            }
+        }
+        *self.relay.lock().await = relay;
+
+        let reach = Reach {
+            rpc: rpc_at,
+            control_planes: reached,
+        };
+        write_json(&self.data.join("reach.json"), &reach);
+        tracing::info!(control_planes = reach.control_planes.len(), "ready");
+        Ok((client, reach))
+    }
+
+    /// Finds the way to every Control Plane in `reached` and has `client` use
+    /// it. Returns the relay to their fronts, and whether any answered.
+    ///
+    /// Done once one has: one is all a connection needs to begin, and a
+    /// silent one would hold the app for its whole timeout. The rest settle
+    /// in the background; the client's clones share them.
+    async fn reach_all(
+        &self,
+        client: &Client,
+        control_planes: &[ControlPlane],
+        reached: &[ControlPlaneReach],
+    ) -> (Option<Relay>, bool) {
+        let relay = self.start_relay(reached).await;
         let mut ways = tokio::task::JoinSet::new();
-        for cp in &control_planes {
+        for cp in control_planes {
             let Some(at) = reached.iter().find(|r| r.star == cp.star) else {
                 continue;
             };
@@ -531,34 +660,30 @@ impl Core {
                     tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
                 })
             });
+            // Its front from the start: for one it was given no way to, the
+            // SDK would ask DNS and go to the endpoint.
+            let first = fronted.as_ref().unwrap_or(&direct).clone();
+            let _ = client.clone().with_control_plane(first);
             ways.spawn(choose_way(direct, fronted));
         }
-        // Ready once one Control Plane is: one is all a connection needs to
-        // begin, and a silent one would hold the app for its whole timeout.
-        // The rest are added as they answer; the client's clones share them.
+        let mut answered = false;
         while let Some(chosen) = ways.join_next().await {
-            if let Ok(chosen) = chosen {
-                let _ = client.clone().with_control_plane(chosen);
+            let Ok((way, answers)) = chosen else { continue };
+            let _ = client.clone().with_control_plane(way);
+            if answers {
+                answered = true;
                 break;
             }
         }
         let rest = client.clone();
         tokio::spawn(async move {
             while let Some(chosen) = ways.join_next().await {
-                if let Ok(chosen) = chosen {
-                    let _ = rest.clone().with_control_plane(chosen);
+                if let Ok((way, _)) = chosen {
+                    let _ = rest.clone().with_control_plane(way);
                 }
             }
         });
-        *self.relay.lock().await = relay;
-
-        let reach = Reach {
-            rpc: rpc_at,
-            control_planes: reached,
-        };
-        write_json(&self.data.join("reach.json"), &reach);
-        tracing::info!(control_planes = reach.control_planes.len(), "ready");
-        Ok((client, reach))
+        (relay, answered)
     }
 
     /// Starts the relay to every Control Plane in `reached` that publishes
@@ -586,27 +711,43 @@ impl Core {
 
     /// Runs a supervisor for `address`, replacing one for another wallet.
     pub(crate) async fn signed_in(self: &Arc<Self>, address: Address) {
+        self.wallet.send_replace(Some(address));
         if matches!(&*self.session.lock().await, Some((a, _)) if *a == address) {
             return;
         }
-        self.signed_out().await;
+        self.end_session().await;
 
-        // Supervisors need the core; wait for it.
+        // Supervisors need the core; wait for it, through however many tries
+        // it takes.
         let mut readiness = self.readiness.subscribe();
-        let ready = match readiness.wait_for(|r| *r != Readiness::Starting).await {
-            Ok(r) => *r == Readiness::Yes,
-            Err(_) => false,
-        };
-        if !ready {
+        if readiness.wait_for(|r| *r == Readiness::Yes).await.is_err() {
             return;
         }
         let Some((client, reach)) = self.ready.lock().await.clone() else {
             return;
         };
+        // Signed out meanwhile, or in twice: one supervisor, for the wallet
+        // signed in now.
+        let mut session = self.session.lock().await;
+        if *self.wallet.borrow() != Some(address) || session.is_some() {
+            return;
+        }
 
         let wallet = WebviewWallet::new(address, self.app.clone(), Arc::clone(&self.signatures));
-        let handle = supervisor::spawn(client, Arc::new(wallet), reach, engine());
+        let directory = client.chain().network().directory;
+        let preparing = client.clone();
+        let handle = supervisor::spawn(
+            client,
+            Arc::new(wallet),
+            reach.clone(),
+            engine(),
+            Load::new(&rpc_url(), &reach.rpc, directory),
+            Failures::kept_at(self.data.join("failures.json")),
+            Trials,
+        );
         self.forward(&handle);
+        tauri::async_runtime::spawn(Arc::clone(self).get_ahead(preparing, address, handle.state()));
+        self.refresh_addresses(&handle, reach.clone());
 
         // Closed while connected, the app left the guard holding; carry on.
         let held = matches!(
@@ -616,11 +757,61 @@ impl Core {
         if held {
             handle.connect(self.supervisor_settings().await).await;
         }
-        *self.session.lock().await = Some((address, handle));
+        *session = Some((address, handle));
     }
 
-    /// Stops the signed-in wallet's supervisor, disconnecting.
+    /// Keeps the wallet's next connection prepared for: the day's rights
+    /// proved, and all they are proved by read, so that pressing the button
+    /// waits for the node alone. Never asks the wallet to sign. Runs until the
+    /// supervisor whose `state` this is stops.
+    async fn get_ahead(
+        self: Arc<Self>,
+        client: Client,
+        address: Address,
+        mut state: watch::Receiver<State>,
+    ) {
+        let wallet = self.wallet(address);
+        let clock = client.chain().deployment().clock;
+        loop {
+            // One more than the route takes: a tunnel brought back at once
+            // finds the slot it had still closing.
+            let slots_wanted = self.settings().await.route.len() + 1;
+            let day = clock.current_epoch();
+            let began = tokio::time::Instant::now();
+            let prepared = client.prepare(&wallet, slots_wanted).await;
+            let failed = prepared.is_err();
+            match prepared {
+                Ok(slots) => {
+                    let took = began.elapsed().as_millis();
+                    tracing::info!(?slots, slots_wanted, took, "prepared to connect");
+                }
+                Err(e) => tracing::warn!("cannot prepare to connect: {e}"),
+            }
+            let new_day = async {
+                // By the wall clock: a phone's timers stand still while it
+                // sleeps.
+                while clock.current_epoch() == day {
+                    tokio::time::sleep(DAY_CHECK).await;
+                }
+                // Not every device at the same moment.
+                tokio::time::sleep(DAY_CHECK.mul_f32(rand::random())).await;
+            };
+            tokio::select! {
+                () = self.ahead.notified() => {}
+                () = new_day => {}
+                () = tokio::time::sleep(PREPARE_RETRY), if failed => {}
+                () = async { while state.changed().await.is_ok() {} } => return,
+            }
+        }
+    }
+
+    /// Forgets the signed-in wallet and stops its supervisor, disconnecting.
     pub(crate) async fn signed_out(&self) {
+        self.wallet.send_replace(None);
+        self.end_session().await;
+    }
+
+    async fn end_session(&self) {
         if let Some((_, handle)) = self.session.lock().await.take() {
             disconnect_and_wait(&handle).await;
         }
@@ -631,6 +822,15 @@ impl Core {
         let session = self.session.lock().await;
         let (_, handle) = session.as_ref().ok_or("sign in first")?;
         handle.connect(settings).await;
+        Ok(())
+    }
+
+    /// Moves to another node of the same route, if there is one.
+    pub(crate) async fn another_node(&self) -> Result<(), String> {
+        let settings = self.supervisor_settings().await;
+        let session = self.session.lock().await;
+        let (_, handle) = session.as_ref().ok_or("sign in first")?;
+        handle.another(settings).await;
         Ok(())
     }
 
@@ -674,10 +874,19 @@ impl Core {
     pub(crate) async fn account(&self) -> Result<Account, String> {
         let (client, address) = self.signed().await?;
         let chain = client.chain();
-        let subscriptions = chain
-            .subscriptions(address)
-            .await
-            .map_err(|e| e.to_string())?
+        let (subscriptions, ways) =
+            tokio::try_join!(chain.subscriptions(address), chain.offers(address))
+                .map_err(|e| e.to_string())?;
+        // Bought or activated, here or on another device.
+        let held: Vec<_> = subscriptions
+            .iter()
+            .map(|s| (s.token.0, s.active, s.slots))
+            .collect();
+        let before = self.held.lock().await.replace(held.clone());
+        if before.is_some_and(|before| before != held) {
+            self.ahead.notify_one();
+        }
+        let subscriptions = subscriptions
             .into_iter()
             .map(|s| SubscriptionView {
                 token: s.token.0,
@@ -689,59 +898,33 @@ impl Core {
             .collect();
         let mut offers = Vec::new();
         let mut faucet = None;
-        for payment in [PaymentChoice::Usdc, PaymentChoice::Echo] {
-            // None: the contract does not take this token now.
-            let Some(price) = chain
-                .subscription_price(payment.into())
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
+        for way in ways {
+            let payment = match way.payment {
+                Payment::Usdc => PaymentChoice::Usdc,
+                Payment::Echo => PaymentChoice::Echo,
+                _ => continue,
             };
-            let balance = chain
-                .balance(address, payment.into())
-                .await
-                .map_err(|e| e.to_string())?;
-            if payment == PaymentChoice::Usdc {
-                faucet = faucet_amount(chain.deployment().chain_id, balance).map(units);
-            }
-            let mut fees = Vec::new();
-            for k in 1..=singula::client::MAX_SLOTS {
-                fees.push(
-                    chain
-                        .gas_fee(GasOp::Purchase, k)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-            // Only USDC pays the fee alongside the price. In USDC each size
-            // is the contract's own price for it: a promotion may cover a
-            // one-slot discount and not a larger one, so it is not k prices.
-            let (costs, charged): (Vec<u128>, Vec<u128>) = if payment == PaymentChoice::Usdc {
-                let mut costs = Vec::new();
-                for k in 1..=singula::client::MAX_SLOTS {
-                    costs.push(chain.mint_cost(k).await.map_err(|e| e.to_string())?);
-                }
-                (costs, fees.clone())
+            // Only USDC pays the fee alongside the price.
+            let charged = if payment == PaymentChoice::Usdc {
+                faucet = faucet_amount(chain.deployment().chain_id, way.balance).map(units);
+                way.gas_fees.clone()
             } else {
-                let costs = (1..=singula::client::MAX_SLOTS)
-                    .map(|k| price * u128::from(k))
-                    .collect();
-                (costs, Vec::new())
+                Vec::new()
             };
-            let affordable = affordable_slots(balance, &costs, &charged);
+            let affordable = affordable_slots(way.balance, &way.costs, &charged);
             offers.push(PriceView {
                 payment,
-                price: units(costs.first().copied().unwrap_or(price)),
+                price: units(way.costs.first().copied().unwrap_or_default()),
                 affordable_slots: affordable,
-                balance: units(balance),
+                balance: units(way.balance),
                 can_afford: affordable >= 1,
-                totals: costs
+                totals: way
+                    .costs
                     .iter()
                     .zip(0..)
                     .map(|(&cost, i)| units_up(cost + charged.get(i).copied().unwrap_or(0)))
                     .collect(),
-                gas_fees: fees.into_iter().map(units_up).collect(),
+                gas_fees: way.gas_fees.into_iter().map(units_up).collect(),
             });
         }
         Ok(Account {
@@ -829,13 +1012,7 @@ impl Core {
     }
 
     async fn signed(&self) -> Result<(Client, Address), String> {
-        let address = self
-            .session
-            .lock()
-            .await
-            .as_ref()
-            .map(|(a, _)| *a)
-            .ok_or("sign in first")?;
+        let address = (*self.wallet.borrow()).ok_or("sign in first")?;
         let client = self
             .ready
             .lock()
@@ -861,7 +1038,10 @@ impl Core {
     pub(crate) async fn save_settings(&self, settings: Settings) {
         let settings = settings.normalized();
         write_json(&self.data.join("settings.json"), &settings);
-        *self.settings.lock().await = settings;
+        let before = std::mem::replace(&mut *self.settings.lock().await, settings.clone());
+        if settings.route.len() > before.route.len() {
+            self.ahead.notify_one();
+        }
     }
 
     /// The countries the network can serve now, from every Control Plane's
@@ -869,7 +1049,8 @@ impl Core {
     /// holds its node.
     pub(crate) async fn locations(&self) -> Result<Locations, String> {
         let (client, reach) = self.ready.lock().await.clone().ok_or("not ready yet")?;
-        let offered = wanderer_core::route::survey(&client, &self.owners, &reach.stars()).await;
+        let offered =
+            wanderer_core::route::survey(&client, Some(&self.owners), &reach.stars()).await;
         if offered.is_empty() {
             return Err("no Control Plane listed its nodes".into());
         }
@@ -900,7 +1081,7 @@ impl Core {
         let node_count = offered.iter().map(|o| o.node).collect::<HashSet<_>>().len();
         let control_plane_operators = offered
             .iter()
-            .map(|o| o.cp_owner)
+            .filter_map(|o| o.cp_owner)
             .collect::<HashSet<_>>()
             .len();
         Ok(Locations {
@@ -933,7 +1114,6 @@ impl Core {
                 password: p.password.clone(),
             });
         supervisor::Settings {
-            access: Access::Anonymous,
             route: s
                 .route
                 .iter()
@@ -980,52 +1160,88 @@ impl Core {
         });
     }
 
+    /// Brings the Control Planes' kept addresses up to date for the next
+    /// start, each time the tunnel comes up: through it, so that the local
+    /// network does not see their names.
+    fn refresh_addresses(&self, handle: &Handle, mut reach: Reach) {
+        let mut state = handle.state();
+        let path = self.data.join("reach.json");
+        tauri::async_runtime::spawn(async move {
+            let up = |s: &State| matches!(s, State::Connected { .. });
+            while state.wait_for(up).await.is_ok() {
+                if reach.refresh(|| up(&state.borrow())).await {
+                    write_json(&path, &reach);
+                }
+                if state.wait_for(|s| !up(s)).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     /// Disconnects before the app exits, so the guard is not left holding.
     pub(crate) async fn shut_down(&self) {
         self.signed_out().await;
     }
 }
 
+/// The RPC node the chain is read through.
+fn rpc_url() -> String {
+    std::env::var("WANDERER_RPC_URL").unwrap_or_else(|_| DEFAULT_RPC.to_owned())
+}
+
 /// How long a Control Plane has to answer, each way, when choosing one.
 const WAY_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// The way to reach a Control Plane: through its front if it answers there
-/// — where the endpoint is blocked, it is the only way, and it hides that
-/// the app talks to Singula — else directly, else the front all the same,
-/// for when the network comes back.
+/// The way to reach a Control Plane, and whether it answered there: through
+/// its front if it has one that answers, else directly, else the front all
+/// the same, for when the network comes back.
 ///
-/// The front's answer settles it, so the endpoint is not waited for once the
-/// front has answered.
+/// The endpoint is tried only once the front has failed: a connection to it
+/// names the Control Plane to the local network, which the front is there to
+/// hide.
 async fn choose_way(
     direct: ControlPlaneClient,
     fronted: Option<ControlPlaneClient>,
-) -> ControlPlaneClient {
+) -> (ControlPlaneClient, bool) {
+    let star = direct.star();
     let Some(fronted) = fronted else {
-        return direct;
+        let answers = answers(&direct).await;
+        return (direct, answers);
     };
-    let answers = |cp: &ControlPlaneClient| {
-        let cp = cp.clone();
-        async move {
-            matches!(
-                tokio::time::timeout(WAY_TIMEOUT, cp.health()).await,
-                Ok(Ok(h)) if h.healthy
-            )
-        }
-    };
-    let via_front = answers(&fronted);
-    let via_endpoint = answers(&direct);
-    tokio::pin!(via_front, via_endpoint);
-    let (via_front, via_endpoint) = tokio::select! {
-        front = &mut via_front => {
-            if front { (true, None) } else { (false, Some(via_endpoint.await)) }
-        }
-        endpoint = &mut via_endpoint => (via_front.await, Some(endpoint)),
-    };
-    tracing::info!(star = %direct.star(), via_front, ?via_endpoint, "Control Plane reached");
-    if via_front || via_endpoint != Some(true) {
-        fronted
+    let way = front_first(answers(&fronted), answers(&direct)).await;
+    tracing::info!(%star, ?way, "Control Plane tried");
+    match way {
+        Way::Front => (fronted, true),
+        Way::Direct => (direct, true),
+        Way::Neither => (fronted, false),
+    }
+}
+
+/// Whether `cp` answers in time that it is healthy.
+async fn answers(cp: &ControlPlaneClient) -> bool {
+    matches!(
+        tokio::time::timeout(WAY_TIMEOUT, cp.health()).await,
+        Ok(Ok(h)) if h.healthy
+    )
+}
+
+/// Which way to a Control Plane works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Front,
+    Direct,
+    Neither,
+}
+
+/// Tries `front`, and `direct` only if it fails.
+async fn front_first(front: impl Future<Output = bool>, direct: impl Future<Output = bool>) -> Way {
+    if front.await {
+        Way::Front
+    } else if direct.await {
+        Way::Direct
     } else {
-        direct
+        Way::Neither
     }
 }
 
@@ -1050,6 +1266,8 @@ async fn disconnect_and_wait(handle: &Handle) {
     handle.disconnect().await;
     let done = state.wait_for(|s| matches!(s, State::Disconnected | State::Failed { .. }));
     let _ = tokio::time::timeout(Duration::from_secs(10), done).await;
+    // The app may be about to exit, or to connect anew.
+    let _ = tokio::time::timeout(Duration::from_secs(3), handle.sessions_ended()).await;
 }
 
 /// What runs the tunnel: the daemon at its socket, which
@@ -1084,6 +1302,28 @@ fn write_json(path: &Path, value: &impl Serialize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn goes_to_the_endpoint_only_once_the_front_has_failed() {
+        let tried = std::cell::Cell::new(false);
+        let direct = |answer| {
+            let tried = &tried;
+            async move {
+                tried.set(true);
+                answer
+            }
+        };
+        assert_eq!(front_first(async { true }, direct(true)).await, Way::Front);
+        assert!(!tried.get(), "the endpoint was contacted");
+        assert_eq!(
+            front_first(async { false }, direct(true)).await,
+            Way::Direct
+        );
+        assert_eq!(
+            front_first(async { false }, direct(false)).await,
+            Way::Neither
+        );
+    }
 
     #[test]
     fn counts_the_gas_fee_in_what_a_balance_affords() {

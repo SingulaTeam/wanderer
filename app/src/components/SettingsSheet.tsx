@@ -1,7 +1,8 @@
 // Transport, DNS, the local network, the language, and the account.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { LOCALES, useI18n, type Locale } from '../i18n';
-import type { Settings } from '../lib/core';
+import { core, type Settings, type Update } from '../lib/core';
 import { RESOLVERS, checkResolver } from '../lib/dns';
 import { LanProxyField } from './LanProxyField';
 import { Sheet } from './Sheet';
@@ -10,6 +11,7 @@ import { Toggle } from './Toggle';
 export function SettingsSheet({
 	settings,
 	address,
+	update,
 	onChange,
 	onSignOut,
 	onOpen,
@@ -17,6 +19,8 @@ export function SettingsSheet({
 }: {
 	settings: Settings;
 	address: string;
+	/** The newer version to get, even if its notice is hidden. */
+	update: Update | null;
 	onChange: (s: Settings) => void;
 	onSignOut: () => void;
 	onOpen: (sheet: 'subscriptions' | 'diagnostics') => void;
@@ -24,6 +28,10 @@ export function SettingsSheet({
 }) {
 	const { t, locale, setLocale } = useI18n();
 	const [copied, setCopied] = useState(false);
+	const [version, setVersion] = useState('');
+	useEffect(() => {
+		getVersion().then(setVersion).catch(console.error);
+	}, []);
 
 	const copy = () => {
 		navigator.clipboard
@@ -132,6 +140,19 @@ export function SettingsSheet({
 						{t.signOut}
 					</button>
 				</Field>
+
+				<div className="flex min-h-11 items-center justify-center gap-1 text-[13px] text-muted">
+					<span>Wanderer {version}</span>
+					{update && (
+						<button
+							type="button"
+							onClick={() => core.openDownloads().catch(console.error)}
+							className="h-11 px-2 font-medium text-brand hover:text-brand-hover"
+						>
+							{t.updateTo(update.version)}
+						</button>
+					)}
+				</div>
 			</div>
 		</Sheet>
 	);

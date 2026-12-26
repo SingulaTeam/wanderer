@@ -12,6 +12,8 @@ type Route = Pick<Settings, 'route' | 'same_operator'>;
 
 export function RouteSheet({
 	locations,
+	locating,
+	onReload,
 	settings,
 	mode,
 	slots,
@@ -20,7 +22,11 @@ export function RouteSheet({
 	onUpgrade,
 	onClose,
 }: {
+	/** Null until the list has been read. */
 	locations: Locations | null;
+	/** Whether it is being read now. */
+	locating: boolean;
+	onReload: () => void;
 	settings: Settings;
 	/** Simple: one hop or three, entry and exit chosen. Advanced: every hop. */
 	mode: Mode;
@@ -48,10 +54,25 @@ export function RouteSheet({
 	// The hop whose country is being chosen.
 	const [picking, setPicking] = useState<number | null>(null);
 
+	// Which hops can be had, and whose, is known from the list alone.
+	if (!locations)
+		return (
+			<Sheet title={t.route} onClose={onClose}>
+				<div role="status" className="flex min-h-[120px] flex-col items-center justify-center gap-2 text-center text-sm text-muted">
+					<p>{locating ? t.loading.locations : t.locationsUnavailable}</p>
+					{!locating && (
+						<button type="button" onClick={onReload} className="min-h-11 px-4 text-brand hover:text-brand-hover">
+							{t.tryAgain}
+						</button>
+					)}
+				</div>
+			</Sheet>
+		);
+
 	// One operator runs every Control Plane: every hop is theirs whatever the
 	// toggle says, so it is on and fixed. Fewer than two nodes: no chain.
-	const oneOperator = locations?.control_plane_operators === 1;
-	const canChain = !locations || locations.node_count >= 2;
+	const oneOperator = locations.control_plane_operators === 1;
+	const canChain = locations.node_count >= 2;
 	// Each hop holds one of the subscription's connections.
 	const maxHops = Math.min(MAX_HOPS, slots ?? MAX_HOPS);
 	const sameOperator = oneOperator || route.same_operator;
@@ -257,12 +278,12 @@ function HopRow({
 	index: number;
 	code: string | null;
 	role: string;
-	locations: Locations | null;
+	locations: Locations;
 	onPick: () => void;
 	onRemove?: () => void;
 }) {
 	const { t, country } = useI18n();
-	const known = code ? locations?.countries.find((c) => c.code === code) : undefined;
+	const known = code ? locations.countries.find((c) => c.code === code) : undefined;
 	return (
 		<div className="relative my-1.5 flex items-center gap-1 rounded-[18px] border border-line bg-bg">
 			<button type="button" onClick={onPick} className="flex min-h-[64px] min-w-0 flex-1 items-center gap-3 py-2 pl-3 text-left">
@@ -279,7 +300,7 @@ function HopRow({
 				<span className="flex min-w-0 flex-1 flex-col gap-0.5">
 					<span className="truncate text-[15px] font-medium">
 						{code ? country(code) : t.anyCountry}
-						{code && !known && locations && <span className="text-[13px] font-normal text-hold-soft"> · {t.stars(0)}</span>}
+						{code && !known && <span className="text-[13px] font-normal text-hold-soft"> · {t.stars(0)}</span>}
 					</span>
 					<span className="text-[12.5px] leading-snug text-muted">{role}</span>
 				</span>
@@ -320,7 +341,7 @@ function CountryPicker({
 	onBack,
 	onChoose,
 }: {
-	locations: Locations | null;
+	locations: Locations;
 	chosen: string | null;
 	onBack: () => void;
 	onChoose: (code: string | null) => void;
@@ -330,7 +351,7 @@ function CountryPicker({
 
 	const shown = useMemo(() => {
 		const q = query.trim().toLowerCase();
-		const all = locations?.countries ?? [];
+		const all = locations.countries;
 		return q ? all.filter((c) => country(c.code).toLowerCase().includes(q) || c.code.toLowerCase() === q) : all;
 	}, [locations, query, country]);
 
@@ -369,8 +390,7 @@ function CountryPicker({
 
 			<p className="mx-1 mb-1.5 mt-5 font-display text-xs tracking-[0.08em] text-muted">{t.countries.toUpperCase()}</p>
 
-			{!locations && <p className="px-1 py-4 text-sm text-muted">{t.locationsUnavailable}</p>}
-			{locations && shown.length === 0 && <p className="px-1 py-4 text-sm text-muted">{t.noCountries}</p>}
+			{shown.length === 0 && <p className="px-1 py-4 text-sm text-muted">{t.noCountries}</p>}
 			<ul className="flex flex-col">
 				{shown.map((c) => (
 					<li key={c.code}>

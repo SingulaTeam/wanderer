@@ -12,6 +12,7 @@
 #   │ wandererd ─ xray ─ wanderer0 (TUN)│  veth  │ node: xray, REALITY on :443   │
 #   │ veth0 203.0.113.2                 ├────────┤ veth1 203.0.113.1             │
 #   │ lan0  10.9.0.2 (the local network)│        │ web   93.184.215.14 :8080 :8443│
+#   │                                   │        │       and an IPv6 one :8080   │
 #   └───────────────────────────────────┘        └───────────────────────────────┘
 #
 # The web server answers with the address a request came from: the node's
@@ -39,6 +40,7 @@ NODE="203.0.113.1"
 # Any public address will do: the real one is out of reach from here, and the
 # node's Xray refuses to connect to reserved ranges such as the TEST-NETs.
 WEB="93.184.215.14"
+WEB6="2606:2800:21f:cb07:6820:80da:af6b:8b2c"
 CP="$WEB:8443" # stands in for a Control Plane the app must reach while holding
 UUID="7316e3b4-53eb-41da-90d9-23bbde8e1cc6"
 FAILED=0
@@ -88,13 +90,14 @@ net ip -6 addr add fd00:113::1/64 dev veth1 nodad
 net ip link set veth1 up
 net ip link add web type dummy
 net ip addr add "$WEB/32" dev web
-net ip addr add 1.1.1.1/32 dev web # the resolver the daemon asks
+net ip -6 addr add "$WEB6/128" dev web nodad
+net ip addr add 1.1.1.1/32 dev web # the resolver Xray asks
 net ip link set web up
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
 	-subj /CN=www.example.com -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
 # Started directly, not through `net`, so $! is the process itself.
-nsenter --target "$NET" --net python3 -I "$HERE/internet.py" "$WEB" "$WORK/cert.pem" "$WORK/key.pem" 1.1.1.1 \
+nsenter --target "$NET" --net python3 -I "$HERE/internet.py" "$WEB" "$WEB6" "$WORK/cert.pem" "$WORK/key.pem" 1.1.1.1 \
 	>>"$WORK/internet.log" 2>&1 &
 # Ready before the first probe, or that probe measures the test, not Wanderer.
 for _ in $(seq 50); do curl -s -m 1 -o /dev/null "http://$WEB:8080/" && break; sleep 0.1; done
@@ -124,10 +127,7 @@ s = socket.socket(socket.AF_UNIX)
 s.connect(sys.argv[1])
 s.sendall(sys.argv[2].encode() + b"\n")
 reply = json.loads(s.makefile().readline())
-if "addresses" in reply:
-    print(reply["reply"], " ".join(reply["addresses"]))
-else:
-    print(reply["reply"], (reply.get("status") or reply)["state"], reply.get("message") or "")
+print(reply["reply"], (reply.get("status") or reply)["state"], reply.get("message") or "")
 ' "$SOCKET" "$1"
 }
 guard() { printf '{"allowed":["%s"],"allow_lan":%s}' "$CP" "$1"; }
@@ -162,8 +162,9 @@ capture_stop() {
 
 probe() {
 	capture_start
-	local web cp
+	local web web6 cp
 	web=$(curl -s -m 3 "http://$WEB:8080/")
+	web6=$(curl -s -m 3 "http://[$WEB6]:8080/")
 	cp=$(curl -sk --http1.1 -m 3 -o /dev/null -w '%{http_code}' "https://$CP/")
 	dig +time=2 +tries=1 +short "r$RANDOM.example.com" @1.1.1.1 >/dev/null 2>&1
 	# Not A or AAAA: Xray forwards it, through the tunnel, or nothing answers.
@@ -178,9 +179,14 @@ probe() {
 	203.0.113.2) WEB_VIA=direct ;;
 	*) WEB_VIA=none ;;
 	esac
+	case "$web6" in
+	"$WEB6") WEB6_VIA=tunnel ;;
+	fd00:113::2) WEB6_VIA=direct ;;
+	*) WEB6_VIA=none ;;
+	esac
 	[[ "$cp" == 000 ]] && CP_REACHED=no || CP_REACHED=yes
-	printf '    web: %-6s  cp: %-3s  txt: %-8s  leaked: %-3s  lan dns: %-3s  lan: %s\n' \
-		"$WEB_VIA" "$CP_REACHED" "$TXT" "$LEAKED" "$LAN_DNS" "$LAN"
+	printf '    web: %-6s  web6: %-6s  cp: %-3s  txt: %-8s  leaked: %-3s  lan dns: %-3s  lan: %s\n' \
+		"$WEB_VIA" "$WEB6_VIA" "$CP_REACHED" "$TXT" "$LEAKED" "$LAN_DNS" "$LAN"
 }
 
 expect() {
@@ -201,12 +207,14 @@ echo "Wanderer leak test — Xray $("$XRAY" version | head -1 | awk '{print $2}'
 echo "before connecting (the test must see traffic when there is no guard):"
 probe
 expect "web" "$WEB_VIA" direct
+expect "web over IPv6" "$WEB6_VIA" direct
 [[ "$LEAKED" -gt 0 ]] || { echo "    FAIL: the capture sees nothing"; FAILED=1; }
 
 echo "connect, Vision:"
 echo "    daemon: $(connect "$VISION")"
 probe
 expect "web" "$WEB_VIA" tunnel
+expect "web over IPv6" "$WEB6_VIA" tunnel
 expect "a TXT query" "$TXT" answered
 sealed
 
@@ -216,6 +224,7 @@ sleep 0.5
 echo "    daemon: $(ctl '{"request":"status"}')"
 probe
 expect "web" "$WEB_VIA" none
+expect "web over IPv6" "$WEB6_VIA" none
 expect "the Control Plane" "$CP_REACHED" yes
 sealed
 
@@ -223,12 +232,24 @@ echo "reconnect, xHTTP:"
 echo "    daemon: $(connect "$XHTTP")"
 probe
 expect "web" "$WEB_VIA" tunnel
+expect "web over IPv6" "$WEB6_VIA" tunnel
 sealed
+
+echo "reconnect with IPv6 switched off for new interfaces:"
+echo 1 >/proc/sys/net/ipv6/conf/default/disable_ipv6
+echo "    daemon: $(connect "$VISION")"
+probe
+expect "web" "$WEB_VIA" tunnel
+expect "web over IPv6" "$WEB6_VIA" none
+sealed
+echo 0 >/proc/sys/net/ipv6/conf/default/disable_ipv6
+echo "    daemon: $(connect "$XHTTP")"
 
 echo "the node goes away (Xray keeps running):"
 stop_node
 probe
 expect "web" "$WEB_VIA" none
+expect "web over IPv6" "$WEB6_VIA" none
 sealed
 start_node
 
@@ -246,16 +267,16 @@ echo "hold, with the local network closed:"
 echo "    daemon: $(ctl "{\"request\":\"hold\",\"guard\":$(guard false)}")"
 probe
 expect "web" "$WEB_VIA" none
+expect "web over IPv6" "$WEB6_VIA" none
 expect "the Control Plane" "$CP_REACHED" yes
 expect "traffic to the local network" "$LAN" 0
 sealed
-echo "    the daemon resolves a node's name meanwhile: $(ctl '{"request":"resolve","host":"node.example"}')"
-expect "the daemon's resolution" "$(ctl '{"request":"resolve","host":"node.example"}')" "resolved $WEB"
 
 echo "disconnect:"
 echo "    daemon: $(ctl '{"request":"disconnect"}')"
 probe
 expect "web" "$WEB_VIA" direct
+expect "web over IPv6" "$WEB6_VIA" direct
 
 echo "the app goes away while connected (a 3 s wait for it):"
 kill "$DAEMON_PID"
@@ -268,6 +289,7 @@ echo "    daemon: $state"
 expect "the daemon" "$state" "ok off "
 probe
 expect "web" "$WEB_VIA" direct
+expect "web over IPv6" "$WEB6_VIA" direct
 
 echo
 if [[ $FAILED == 0 ]]; then echo "all sealed"; else

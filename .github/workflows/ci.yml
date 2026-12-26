@@ -45,6 +45,21 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx vite build
 
+  xray:
+    name: Tests (Xray for Android)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android/xray
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: android/xray/go.mod
+          cache-dependency-path: android/xray/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+
   linux:
     name: Clippy and tests (Linux)
     runs-on: ubuntu-latest

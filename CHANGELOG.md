@@ -6,6 +6,76 @@ All notable changes to Wanderer are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-26
+
+Needs Control Planes and nodes updated since 2026-12-26.
+
+### Added
+
+- IPv6 inside the tunnel: sites and services that have only an IPv6 address
+  open through a node that has IPv6. Everything else keeps going over IPv4,
+  and IPv6 still never leaves outside the tunnel.
+- A start-up screen that says what the app is waiting for. The home screen
+  comes once the subscription is known, so nothing can be pressed too early.
+- Wanderer says when a newer version is out. One that differs only in the last
+  number can wait; any other is needed, as this version may no longer connect
+  to the network. It asks GitHub at start-up and once a day; "Update" opens
+  the website's downloads. It installs nothing by itself, and never stops you
+  from connecting.
+- "Another node" on the connected screen moves to a different node of the same
+  route. It shows when there is one.
+
+### Changed
+
+- A connection counts as working only once about 64 KB has come through it, not
+  just a short answer. A network that lets a connection start and then freezes
+  it is noticed, and Wanderer moves on. While connected this is checked again
+  when much is sent and little comes back.
+- A node that carried no traffic is tried last for 6 hours, on the network it
+  failed on, also after disconnecting or restarting the app. With no other
+  node, it is still taken.
+- Connecting waits for the node alone: what the day's anonymous proof is made
+  from is read, and the proof made, while the app starts, and kept for the day.
+  Slots added to a subscription work at once.
+- The app asks the RPC node for far less: some forty requests before a
+  connection became ten or so, and the thirty-odd behind the subscription, every
+  half a minute, three.
+- While connecting, Wanderer says what it is waiting for: a node being chosen,
+  its session, which way to the node of how many, the check of the traffic;
+  and, when it starts over, why.
+- The ways to a node — its covers, over raw TCP and over xHTTP — are tried
+  overlapping, before the tunnel goes up, and it goes up on the first that
+  works. Where the likeliest one is blocked this takes a few seconds, and a
+  node that carries nothing is left after about 10 seconds instead of 50 when
+  the route could begin at another.
+- "Disconnect" frees the subscription's connection at once, for this device or
+  another. One a device left without a word is free after a minute, and
+  Wanderer waits for it.
+- Every ping of a connection goes through the tunnel, and none is sent while
+  it is down.
+- A way to a node that got nothing through is tried last on the next attempt.
+- A Control Plane with a front is contacted at its own endpoint only when the
+  front does not answer.
+- Control Planes' addresses are kept between runs and refreshed through the
+  tunnel; their names are looked up outside it only when no address is kept
+  or none of the kept ones answers.
+- Names looked up outside the tunnel are asked over DNS-over-HTTPS, of the
+  resolver in the settings, or Cloudflare if that one is plain DNS. The
+  system's DNS is asked only if it does not answer within 3 seconds.
+- A node is reached only at the IPv4 address it gives. The Network Guard no
+  longer lets any DNS query out beside the tunnel.
+- The route can be edited only once the list of countries has been read, and
+  a list read before is kept when reading it again fails.
+- When the subscription cannot be read, the home screen says so, and reads it
+  again every 5 seconds instead of every 30.
+
+### Fixed
+
+- The subscription could be asked for a moment too early at start-up, which
+  left the button disabled for half a minute.
+- "Try again" after a failed start left the wallet signed out until the app was
+  restarted.
+
 ## [0.8.3] - 2026-12-17
 
 ### Added
@@ -17,6 +87,7 @@ All notable changes to Wanderer are recorded here. The format follows
   first scan. The camera is asked for on the first scan, and is optional: a
   device without one still installs Wanderer.
 - Android: "Paste" puts a copied link into the field with one tap.
+
 ## [0.8.2] - 2026-12-17
 
 ### Changed
@@ -205,7 +276,8 @@ settle the shared journal on chain. Wanderer 0.5 no longer connects to them.
 
 0.1.0 to 0.4.3 were released before the repository was public.
 
-[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/SingulaTeam/wanderer/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/SingulaTeam/wanderer/compare/v0.8.3...v0.9.0
 [0.8.3]: https://github.com/SingulaTeam/wanderer/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/SingulaTeam/wanderer/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/SingulaTeam/wanderer/compare/v0.8.0...v0.8.1

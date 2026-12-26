@@ -5,6 +5,11 @@ name: Release
 # suffix — v0.4.5-rc1 — makes a prerelease, which the websites, reading the
 # latest release, do not offer.
 #
+# Running apps read the version as major.minor.patch. A higher patch is an
+# update that can wait. A higher minor or major is shown as needed: raise one
+# when older versions stop working with the network, and release it days before
+# they do.
+#
 # The packages are built by the same scripts as on a developer's machine,
 # except for Windows, which builds natively here rather than across from Linux.
 #

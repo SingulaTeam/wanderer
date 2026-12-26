@@ -11,12 +11,20 @@ export type NoticeKind = 'pings_lost' | 'shared_credentials' | 'slot_taken' | 't
 /** A notice, and when it happened (unix seconds): shown once, until dismissed. */
 export type Noticed = { kind: NoticeKind; at: number };
 
+/** What a connection is waiting for; see `wanderer_core::supervisor::Step`. */
+export type Step =
+	| { at: 'preparing' }
+	| { at: 'choosing' }
+	| { at: 'opening'; node: number; hop: number; hops: number }
+	| { at: 'trying'; node: number; way: number; ways: number }
+	| { at: 'checking'; hop: number; hops: number };
+
 /** The supervisor's state; see `wanderer_core::supervisor::State`. */
 export type State =
 	| { state: 'disconnected' }
-	| { state: 'connecting' }
+	| { state: 'connecting'; step: Step }
 	| { state: 'connected'; nodes: number[]; transport: Transport; cover: string; notice?: Noticed }
-	| { state: 'holding'; problem: Problem }
+	| { state: 'holding'; problem: Problem; step?: Step }
 	| { state: 'disconnecting' }
 	| { state: 'failed'; problem: Problem };
 
@@ -117,13 +125,19 @@ export type Readiness =
 	| { ready: 'yes' }
 	| { ready: 'no'; reason: string };
 
+/** A newer version; `required` when this one may no longer connect. */
+export type Update = { version: string; required: boolean };
+
 export const core = {
 	readiness: () => invoke<Readiness>('readiness'),
 	retry: () => invoke<void>('retry'),
+	update: () => invoke<Update | null>('update'),
+	openDownloads: () => invoke<void>('open_downloads'),
 	state: () => invoke<State>('state'),
 	settings: () => invoke<Settings>('settings'),
 	saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
 	connect: () => invoke<void>('connect'),
+	anotherNode: () => invoke<void>('another_node'),
 	disconnect: () => invoke<void>('disconnect'),
 	join: (link: string) => invoke<void>('join', { link }),
 	share: () => invoke<SharedLink | null>('share'),
@@ -152,4 +166,8 @@ export function onTraffic(f: (t: Traffic) => void): Promise<UnlistenFn> {
 
 export function onReadiness(f: (r: Readiness) => void): Promise<UnlistenFn> {
 	return listen<Readiness>('core:readiness', (e) => f(e.payload));
+}
+
+export function onUpdate(f: (u: Update | null) => void): Promise<UnlistenFn> {
+	return listen<Update | null>('core:update', (e) => f(e.payload));
 }

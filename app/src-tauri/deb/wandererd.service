@@ -14,8 +14,8 @@ RestartSec=2
 RuntimeDirectory=wanderer
 RuntimeDirectoryMode=0755
 
-# It needs the network and nothing else: TUN devices, routes, nftables, socket
-# marks and binding to an interface. Root otherwise, but root with only these.
+# It needs the network and nothing else: TUN devices, routes, nftables
+# and binding to an interface. Root otherwise, but root with only these.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes

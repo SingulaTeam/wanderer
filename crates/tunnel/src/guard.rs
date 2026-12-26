@@ -8,8 +8,9 @@
 //!
 //! It drops everything the machine sends except to the TUN, the node, the
 //! endpoints the app needs to reconnect, DHCP, and the local network if
-//! allowed; IPv6 is dropped outright, because it is not tunnelled yet. DNS to
-//! anything but the TUN is dropped even on the local network.
+//! allowed; IPv6 is dropped anywhere but to the TUN. DNS to
+//! anything but the TUN is dropped, on the local network too and with no
+//! exception: nodes give their addresses, so there is no name to look up.
 
 use std::net::SocketAddrV4;
 
@@ -18,11 +19,6 @@ use crate::plan::GuardPolicy;
 
 /// The nftables table the guard owns. Nothing else touches it.
 pub const TABLE: &str = "wanderer";
-
-/// The socket mark on the daemon's own DNS queries, the only ones the guard
-/// lets out while it holds: the names of nodes, which the app must reach to
-/// reconnect. `SO_MARK` needs `CAP_NET_ADMIN`, so no other program can set it.
-pub const RESOLVER_MARK: u32 = 0x5744_4e53; // "WDNS"
 
 /// Private, link-local and multicast IPv4: the local network.
 const LAN: &[&str] = &[
@@ -61,8 +57,7 @@ pub fn install(policy: &GuardPolicy, node: Option<SocketAddrV4>) -> String {
     };
 
     // Declaring an existing table is a no-op, so the delete always has
-    // something to delete. The DHCP rule keeps the machine's lease alive;
-    // the marked DNS is the daemon resolving a node's name.
+    // something to delete. The DHCP rule keeps the machine's lease alive.
     // Containers and virtual machines route through the host and pass the
     // forward hook, not the output one; between local virtual networks, which
     // live in private ranges, they are left alone.
@@ -85,7 +80,6 @@ table inet {TABLE} {{
 \t\toifname \"{TUN_NAME}\" accept
 \t\tmeta nfproto ipv6 drop
 \t\tudp sport 68 udp dport 67 accept
-\t\tmeta mark {RESOLVER_MARK:#x} udp dport 53 accept
 \t\tip daddr . tcp dport @allowed4 accept
 \t\tmeta l4proto {{ tcp, udp }} th dport 53 drop
 \t\t{lan_output}
@@ -169,11 +163,7 @@ mod tests {
         let at = |rule: &str| output.find(rule).unwrap();
         assert!(at("th dport 53 drop") < at("@lan4 accept"));
         assert!(at("ipv6 drop") < at("@lan4 accept"));
-        assert!(
-            at(&format!("meta mark {RESOLVER_MARK:#x} udp dport 53 accept"))
-                < at("th dport 53 drop"),
-            "the daemon's queries pass before DNS is dropped"
-        );
+        assert!(!output.contains("dport 53 accept"), "no DNS gets past");
         assert!(at(&format!("oifname \"{TUN_NAME}\" accept")) < at("ipv6 drop"));
         assert!(output.contains("policy drop"));
     }

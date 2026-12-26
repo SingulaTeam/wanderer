@@ -9,7 +9,6 @@
 //! There is no privilege boundary here, so the plugin takes the Xray
 //! configuration itself, built from the same plan as on a desktop.
 
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +60,22 @@ pub(crate) async fn start_relay(config: &str) -> Result<(), String> {
         .await
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// Runs a trial of the ways to a node (see `wanderer_core::trial`), in place
+/// of any running.
+pub(crate) async fn start_trial(config: &str) -> Result<(), String> {
+    call::<serde_json::Value>("startTrial", RelayArgs { config })
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Stops the trial.
+pub(crate) async fn stop_trial() {
+    if let Err(e) = call::<serde_json::Value>("stopTrial", ()).await {
+        tracing::warn!("stopping the trial: {e}");
+    }
 }
 
 #[derive(Serialize)]
@@ -193,19 +208,5 @@ impl Engine for VpnService {
 
     async fn disconnect(&mut self) -> Result<Status, DaemonError> {
         request("disconnect", ()).await
-    }
-
-    /// The app is outside the interface while it holds and inside the tunnel
-    /// while it is up, so the system resolver works either way.
-    async fn resolve(&mut self, host: &str) -> Result<Vec<Ipv4Addr>, DaemonError> {
-        let addresses = tokio::net::lookup_host((host, 443))
-            .await
-            .map_err(DaemonError::Unreachable)?
-            .filter_map(|a| match a.ip() {
-                IpAddr::V4(ip) => Some(ip),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
-        Ok(addresses)
     }
 }
