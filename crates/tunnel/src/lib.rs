@@ -15,10 +15,8 @@
 //! - [`xray`]: the Xray configuration for a plan.
 //! - [`guard`]: the nftables ruleset for a policy (Linux).
 //! - [`wfp`]: the Windows Filtering Platform filters for a policy (Windows).
-//! - [`dns`]: DNS queries and answers, for names looked up past the guard.
 //! - [`ipc`]: the requests and replies on the daemon's socket.
 
-pub mod dns;
 pub mod guard;
 pub mod ipc;
 pub mod plan;

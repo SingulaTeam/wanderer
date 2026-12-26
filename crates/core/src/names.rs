@@ -1,18 +1,20 @@
 //! Looking names up outside the tunnel without showing them to the network.
 //!
 //! The names the app needs before a tunnel is up — the RPC node, a Control
-//! Plane it has no address of, a node published by name — are asked over
-//! DNS-over-HTTPS, of the resolver the person set. The network sees that a
-//! resolver is asked, not what.
+//! Plane it has no address of — are asked over DNS-over-HTTPS, of the resolver
+//! the person set. The network sees that a resolver is asked, not what. No
+//! guard holds then, and none is opened for it.
 //!
 //! A network may block the resolver. The system's DNS is asked then: it shows
 //! the names, but without them the app could not start at all.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use wanderer_tunnel::{Endpoint, Resolver, dns};
+use wanderer_tunnel::Resolver;
+
+use crate::dns;
 
 /// How long the resolver has to answer.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -27,7 +29,6 @@ pub struct Names {
     /// `None` if no HTTP client can be built here.
     client: Option<reqwest::Client>,
     url: String,
-    resolver: Ipv4Addr,
     silent: AtomicBool,
 }
 
@@ -41,10 +42,10 @@ impl Names {
         } else {
             Resolver::default()
         };
-        Self::at(resolver.server(), resolver.address)
+        Self::at(resolver.server())
     }
 
-    fn at(url: String, resolver: Ipv4Addr) -> Self {
+    fn at(url: String) -> Self {
         let builder = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
@@ -62,15 +63,8 @@ impl Names {
                 .inspect_err(|e| tracing::warn!("no DNS-over-HTTPS: {e}"))
                 .ok(),
             url,
-            resolver,
             silent: AtomicBool::new(false),
         }
-    }
-
-    /// Where the resolver is asked: what a guard must admit.
-    #[must_use]
-    pub fn endpoint(&self) -> Endpoint {
-        Endpoint(SocketAddrV4::new(self.resolver, 443))
     }
 
     /// The IPv4 addresses of `host`: from the resolver, or from the system if
@@ -88,7 +82,7 @@ impl Names {
 
     /// What the resolver says of `host`; `None` if it did not answer, or if
     /// `host` is none of its business: an address, or a name of this machine.
-    pub async fn over_https(&self, host: &str) -> Option<std::io::Result<Vec<Ipv4Addr>>> {
+    async fn over_https(&self, host: &str) -> Option<std::io::Result<Vec<Ipv4Addr>>> {
         if host.parse::<IpAddr>().is_ok() || !host.trim_end_matches('.').contains('.') {
             return None;
         }
@@ -130,11 +124,7 @@ impl Names {
 
 /// The IPv4 addresses of `host`, by the system's DNS. With the tunnel up it
 /// asks through the tunnel.
-///
-/// # Errors
-///
-/// Fails when `host` has no IPv4 address, or does not resolve.
-pub async fn system(host: &str) -> std::io::Result<Vec<Ipv4Addr>> {
+pub(crate) async fn system(host: &str) -> std::io::Result<Vec<Ipv4Addr>> {
     let addresses = tokio::net::lookup_host((host, 0))
         .await?
         .filter_map(|a| match a.ip() {
@@ -208,7 +198,7 @@ mod tests {
                 stream.write_all(&answer).await.unwrap();
             }
         });
-        (Names::at(url, Ipv4Addr::LOCALHOST), asked)
+        (Names::at(url), asked)
     }
 
     #[tokio::test]

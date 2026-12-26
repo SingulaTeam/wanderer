@@ -3,7 +3,6 @@
 //! On Linux it listens on a Unix socket, on Windows on a named pipe; the
 //! lines on either are the same.
 
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use tokio::io::{
@@ -56,18 +55,8 @@ impl Daemon {
         }
     }
 
-    async fn request(&mut self, request: &Request) -> Result<Status, DaemonError> {
-        match self.send(request).await? {
-            Reply::Ok(status) => {
-                check_version(&status)?;
-                Ok(status)
-            }
-            _ => Err(DaemonError::Garbled),
-        }
-    }
-
     /// Sends `request`; a refusal becomes [`DaemonError::Refused`].
-    async fn send(&mut self, request: &Request) -> Result<Reply, DaemonError> {
+    async fn request(&mut self, request: &Request) -> Result<Status, DaemonError> {
         let line = serde_json::to_vec(request).map_err(|_| DaemonError::Garbled)?;
         // A connection the daemon closed — it restarted, say — fails on use;
         // one fresh attempt tells that apart from a daemon that is gone.
@@ -80,11 +69,14 @@ impl Daemon {
                 .map_err(DaemonError::Unreachable)?
         };
         match serde_json::from_slice(&reply).map_err(|_| DaemonError::Garbled)? {
+            Reply::Ok(status) => {
+                check_version(&status)?;
+                Ok(status)
+            }
             Reply::Error { message, status } => {
                 check_version(&status)?;
                 Err(DaemonError::Refused { message, status })
             }
-            reply => Ok(reply),
         }
     }
 
@@ -136,16 +128,6 @@ impl Engine for Daemon {
 
     async fn disconnect(&mut self) -> Result<Status, DaemonError> {
         self.request(&Request::Disconnect).await
-    }
-
-    async fn resolve(&mut self, host: &str) -> Result<Vec<Ipv4Addr>, DaemonError> {
-        let request = Request::Resolve {
-            host: host.to_owned(),
-        };
-        match self.send(&request).await? {
-            Reply::Resolved { addresses } => Ok(addresses),
-            _ => Err(DaemonError::Garbled),
-        }
     }
 }
 

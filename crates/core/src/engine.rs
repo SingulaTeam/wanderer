@@ -6,7 +6,6 @@
 //! with the same [`Status`].
 
 use std::future::Future;
-use std::net::Ipv4Addr;
 
 use wanderer_tunnel::ipc::Status;
 use wanderer_tunnel::{GuardPolicy, TunnelPlan};
@@ -49,15 +48,4 @@ pub trait Engine: Send + Sync + 'static {
     ///
     /// Returns [`DaemonError`] if it cannot be reached or refuses.
     fn disconnect(&mut self) -> impl Future<Output = Result<Status, DaemonError>> + Send;
-
-    /// The IPv4 addresses of a node's `host`, resolved past the guard.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DaemonError`] if it cannot be reached or the name does not
-    /// resolve.
-    fn resolve(
-        &mut self,
-        host: &str,
-    ) -> impl Future<Output = Result<Vec<Ipv4Addr>, DaemonError>> + Send;
 }

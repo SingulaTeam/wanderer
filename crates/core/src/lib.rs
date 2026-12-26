@@ -19,6 +19,7 @@
 //! - [`problem`]: what went wrong, in terms the person can act on.
 
 pub mod daemon;
+mod dns;
 pub mod engine;
 pub mod front;
 pub mod names;

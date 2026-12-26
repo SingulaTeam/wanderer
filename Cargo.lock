@@ -7154,10 +7154,8 @@ dependencies = [
 name = "wanderer-daemon"
 version = "0.8.3"
 dependencies = [
- "rand 0.9.5",
  "rustix",
  "serde_json",
- "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

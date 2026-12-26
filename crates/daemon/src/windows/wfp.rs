@@ -11,23 +11,20 @@
 //! next boot: a daemon that dies while connected leaves the machine offline,
 //! not leaking, and removes them when it starts again.
 
-use std::ffi::c_void;
-
 use wanderer_tunnel::TUN_NAME;
 use wanderer_tunnel::wfp::{Action, Condition, Family, Filter};
 use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL,
-    FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_V4_ADDR_AND_MASK,
-    FWP_V4_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT,
-    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_NONE, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_SUBLAYER0,
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmFreeMemory0,
-    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
-    FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16,
+    FWP_UINT32, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_ACTION0, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
+    FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
+    FWPM_FILTER_FLAG_NONE, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_SUBLAYER0, FwpmEngineClose0,
+    FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmProviderAdd0, FwpmSubLayerAdd0,
+    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows_sys::core::GUID;
@@ -223,8 +220,6 @@ fn key(index: u16) -> GUID {
 struct Context {
     /// The TUN's LUID, if it exists.
     tun: Option<u64>,
-    /// The daemon's application id, as WFP identifies a program.
-    daemon: AppId,
 }
 
 /// Storage the conditions point into.
@@ -266,16 +261,6 @@ impl Values {
                     value(FWP_UINT64, FWP_CONDITION_VALUE0_0 { uint64: pointer }),
                 )
             }
-            Condition::Daemon => (
-                FWPM_CONDITION_ALE_APP_ID,
-                FWP_MATCH_EQUAL,
-                value(
-                    FWP_BYTE_BLOB_TYPE,
-                    FWP_CONDITION_VALUE0_0 {
-                        byteBlob: context.daemon.0,
-                    },
-                ),
-            ),
             Condition::RemoteNetwork { address, prefix } => {
                 let mask = u32::MAX.checked_shl(32 - u32::from(*prefix)).unwrap_or(0);
                 // Host byte order, as WFP takes IPv4 addresses.
@@ -335,41 +320,12 @@ fn value(
     }
 }
 
-/// A program's WFP application id, freed when dropped.
-struct AppId(*mut FWP_BYTE_BLOB);
-
-impl AppId {
-    /// The id of the running daemon's executable.
-    fn of_this_program() -> Result<Self, WfpError> {
-        let path = std::env::current_exe().map_err(|_| WfpError {
-            call: "current_exe",
-            code: 0,
-        })?;
-        let path = wide(&path.to_string_lossy());
-        let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-        // SAFETY: `path` is NUL-terminated; WFP allocates the blob, freed in
-        // Drop with FwpmFreeMemory0.
-        let code = unsafe { FwpmGetAppIdFromFileName0(path.as_ptr(), &raw mut blob) };
-        check("FwpmGetAppIdFromFileName0", code)?;
-        Ok(Self(blob))
-    }
-}
-
-impl Drop for AppId {
-    fn drop(&mut self) {
-        let mut pointer = self.0.cast::<c_void>();
-        // SAFETY: the blob was allocated by WFP and is freed once.
-        unsafe { FwpmFreeMemory0(&raw mut pointer) };
-    }
-}
-
 /// Replaces the guard with `filters`. The TUN is admitted if it exists.
 pub(crate) fn apply(filters: &[Filter]) -> Result<(), WfpError> {
     let engine = Engine::open()?;
     engine.register()?;
     let context = Context {
         tun: iface::luid(TUN_NAME),
-        daemon: AppId::of_this_program()?,
     };
     engine.transaction(|e| {
         e.clear()?;

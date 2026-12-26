@@ -22,6 +22,8 @@ All notable changes to Wanderer are recorded here. The format follows
 - Names looked up outside the tunnel are asked over DNS-over-HTTPS, of the
   resolver in the settings, or Cloudflare if that one is plain DNS. The
   system's DNS is asked only if it does not answer within 3 seconds.
+- A node is reached only at the IPv4 address it gives. The Network Guard no
+  longer lets any DNS query out beside the tunnel.
 
 ## [0.8.3] - 2026-12-17
 

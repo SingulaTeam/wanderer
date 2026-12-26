@@ -29,7 +29,6 @@ mod firewall;
 mod guard;
 #[cfg(unix)]
 mod nft;
-mod resolve;
 mod server;
 #[cfg(windows)]
 mod windows;

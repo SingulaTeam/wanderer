@@ -8,9 +8,9 @@
 //!
 //! Within the sublayer the filter with the highest weight that matches
 //! decides. The guard lets out the TUN, the node, the endpoints the app needs
-//! to reconnect, DHCP, the daemon's own DNS queries for node names and the
-//! local network if allowed; DNS to anything else and the rest of IPv4 are
-//! blocked, IPv6 entirely, because it is not tunnelled yet.
+//! to reconnect, DHCP and the local network if allowed; DNS outside the TUN and
+//! the rest of IPv4 are blocked, IPv6 entirely, because it is not tunnelled
+//! yet.
 //!
 //! The filters outlive the daemon: if it dies while connected the machine
 //! stays offline rather than leaking, until the daemon starts again and
@@ -45,8 +45,6 @@ pub enum Condition {
     Loopback,
     /// Traffic out of the TUN interface.
     Tun,
-    /// Traffic from the daemon's own process.
-    Daemon,
     /// To an address in this network.
     RemoteNetwork {
         /// Its address.
@@ -142,17 +140,6 @@ pub fn filters(policy: &GuardPolicy, node: Option<SocketAddrV4>, tun: bool) -> V
             vec![Condition::Tun],
         );
     }
-    add(
-        "the daemon resolving node names",
-        Family::V4,
-        13,
-        Action::Permit,
-        vec![
-            Condition::Daemon,
-            Condition::Protocol(Protocol::Udp),
-            Condition::RemotePort(53),
-        ],
-    );
     add(
         "DHCP",
         Family::V4,
@@ -278,7 +265,6 @@ mod tests {
         let weight = |name| named(&fs, name)[0].weight;
         assert!(weight("DNS outside the tunnel") > weight("the local network"));
         assert!(weight("the tunnel") > weight("DNS outside the tunnel"));
-        assert!(weight("the daemon resolving node names") > weight("DNS outside the tunnel"));
         assert_eq!(
             named(&filters(&policy(false), None, true), "the local network"),
             Vec::<&Filter>::new()

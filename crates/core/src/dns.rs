@@ -16,7 +16,7 @@ const MAX_NAME: usize = 253;
 /// `None` if `host` cannot be a name: an empty label, or one longer than DNS
 /// allows.
 #[must_use]
-pub fn query(id: u16, host: &str) -> Option<Vec<u8>> {
+pub(crate) fn query(id: u16, host: &str) -> Option<Vec<u8>> {
     let host = host.trim_end_matches('.');
     if host.len() > MAX_NAME {
         return None;
@@ -41,7 +41,7 @@ pub fn query(id: u16, host: &str) -> Option<Vec<u8>> {
 /// The A records of an answer to query `id`; empty when the name has none or
 /// does not exist. `None` if it is no answer to it, or the resolver failed.
 #[must_use]
-pub fn answer(id: u16, msg: &[u8]) -> Option<Vec<Ipv4Addr>> {
+pub(crate) fn answer(id: u16, msg: &[u8]) -> Option<Vec<Ipv4Addr>> {
     let u16_at = |i: usize| Some(u16::from_be_bytes([*msg.get(i)?, *msg.get(i + 1)?]));
     if u16_at(0)? != id || msg.get(2)? & 0x80 == 0 {
         return None; // not ours, or not an answer

@@ -9,7 +9,6 @@
 //! There is no privilege boundary here, so the plugin takes the Xray
 //! configuration itself, built from the same plan as on a desktop.
 
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -193,19 +192,5 @@ impl Engine for VpnService {
 
     async fn disconnect(&mut self) -> Result<Status, DaemonError> {
         request("disconnect", ()).await
-    }
-
-    /// The app is outside the interface while it holds and inside the tunnel
-    /// while it is up, so the system resolver works either way.
-    async fn resolve(&mut self, host: &str) -> Result<Vec<Ipv4Addr>, DaemonError> {
-        let addresses = tokio::net::lookup_host((host, 443))
-            .await
-            .map_err(DaemonError::Unreachable)?
-            .filter_map(|a| match a.ip() {
-                IpAddr::V4(ip) => Some(ip),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
-        Ok(addresses)
     }
 }

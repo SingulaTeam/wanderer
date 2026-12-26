@@ -11,9 +11,8 @@ use serde::{Deserialize, Serialize};
 /// How to reach one session's node, or a chain of them.
 ///
 /// Built by the app from the sessions' tunnel settings once it has chosen a
-/// cover, a server name and a transport. Nodes are IPv4 addresses: the app
-/// resolves names itself, before the guard is up, because the guard admits
-/// addresses, not names.
+/// cover, a server name and a transport. Nodes are IPv4 addresses, as they
+/// give them in their sessions' settings.
 ///
 /// The first node is the one the machine connects to, and the only one the
 /// guard admits. Each [`onward`](Self::onward) hop is reached through the

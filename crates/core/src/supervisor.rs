@@ -86,12 +86,10 @@ use singula::journal::CloseReason;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use wanderer_tunnel::ipc;
-use wanderer_tunnel::plan::MAX_ALLOWED_ENDPOINTS;
 use wanderer_tunnel::{EarlyExit, GuardPolicy, Hop, LanProxy, Resolver, TunnelPlan};
 
 use crate::daemon::DaemonError;
 use crate::engine::Engine;
-use crate::names::{self, Names};
 use crate::problem::{self, Notice, Problem};
 use crate::reach::Reach;
 use crate::route::{self, Owners, Pick, Wanted};
@@ -766,13 +764,9 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             })?;
         let node = connection.node();
         let tunnel = connection.tunnel();
-        let address = match tunnel.address.parse::<Ipv4Addr>() {
-            Ok(ip) => Some(ip),
-            Err(_) => self.resolve_node(&tunnel.address, settings, guard).await,
-        };
-        let Some(address) = address else {
+        let Ok(address) = tunnel.address.parse::<Ipv4Addr>() else {
             self.ends.tell(connection);
-            return Err(unresolved(node));
+            return Err(no_address(node));
         };
         let mut live = Live {
             offer: Offer::from(tunnel),
@@ -811,38 +805,6 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         }
         self.announce(&live);
         Ok(live)
-    }
-
-    /// The address of a node published by the name `host`, asked beside the
-    /// tunnel, which is not up yet: over DNS-over-HTTPS, with the guard
-    /// letting out its resolver for just this query, or else by the daemon,
-    /// whose own plain queries pass the guard.
-    async fn resolve_node(
-        &mut self,
-        host: &str,
-        settings: &Settings,
-        guard: &GuardPolicy,
-    ) -> Option<Ipv4Addr> {
-        let names = Names::new(&settings.resolver);
-        let mut with_resolver = guard.clone();
-        with_resolver.allowed.truncate(MAX_ALLOWED_ENDPOINTS - 1);
-        with_resolver.allowed.push(names.endpoint());
-        let mut answered = None;
-        if self.daemon.hold(&with_resolver).await.is_ok() {
-            answered = names.over_https(host).await;
-        }
-        if let Err(e) = self.daemon.hold(guard).await {
-            tracing::warn!("holding: {e}");
-        }
-        let addresses = match answered {
-            Some(answered) => answered.map_err(|e| e.to_string()),
-            None => self.daemon.resolve(host).await.map_err(|e| e.to_string()),
-        };
-        addresses
-            .inspect_err(|e| tracing::warn!(host, "{e}"))
-            .ok()?
-            .first()
-            .copied()
     }
 
     /// The nodes for the route the person asked for.
@@ -913,16 +875,10 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
                 other => other,
             })?;
         let tunnel = connection.tunnel();
-        let address = match tunnel.address.parse::<Ipv4Addr>() {
-            Ok(ip) => Some(ip),
-            // The tunnel is up, so the system resolver asks through it.
-            // The daemon's resolver would ask beside the tunnel, in the
-            // clear, and name the hop to the local network.
-            Err(_) => resolve_through_tunnel(&tunnel.address).await,
-        };
+        let address = tunnel.address.parse::<Ipv4Addr>().ok();
         let Some(hop) = address.and_then(|ip| Offer::from(tunnel).hop(ip)) else {
             connection.close_within(HOP_END_TIMEOUT).await;
-            return Err(unresolved(pick.node));
+            return Err(no_address(pick.node));
         };
         live.onward.push(hop);
         live.connections.push(connection);
@@ -1287,10 +1243,11 @@ fn refusal_at(e: &ClientError, clock: &Clock, cp: StarId) -> Refusal {
     }
 }
 
-/// The node's address did not resolve.
-fn unresolved(node: StarId) -> Refusal {
+/// The node gave no address this device can reach it at. A name is none: to
+/// look it up here would tell the local network which node comes next.
+fn no_address(node: StarId) -> Refusal {
     Refusal::Transient {
-        problem: Problem::new(problem::Kind::Node, "the node's address does not resolve"),
+        problem: Problem::new(problem::Kind::Node, "the node gave no IPv4 address"),
         avoid: Some(node),
     }
 }
@@ -1301,15 +1258,6 @@ fn silent(node: StarId) -> Refusal {
         problem: Problem::new(problem::Kind::Node, "the node does not carry traffic"),
         avoid: Some(node),
     }
-}
-
-/// `host`'s first IPv4 address, by the system's resolver.
-async fn resolve_through_tunnel(host: &str) -> Option<Ipv4Addr> {
-    let addresses = tokio::time::timeout(VERIFY_TIMEOUT, names::system(host))
-        .await
-        .ok()?
-        .ok()?;
-    addresses.first().copied()
 }
 
 /// The next event of any of `connections`.
