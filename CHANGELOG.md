@@ -34,6 +34,8 @@ Needs Control Planes and nodes updated since 2026-12-26.
 - A node that carried no traffic is tried last for 6 hours, on the network it
   failed on, also after disconnecting or restarting the app. With no other
   node, it is still taken.
+- When the route could begin at another node, Wanderer leaves one that carries
+  nothing after about 25 seconds instead of 50.
 - "Disconnect" frees the subscription's connection at once, for this device or
   another. One a device left without a word is free after a minute, and
   Wanderer waits for it.

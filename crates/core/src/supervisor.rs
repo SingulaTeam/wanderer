@@ -130,6 +130,9 @@ const PINGS_TO_CHECK: u32 = 2;
 /// How long the ways to a node are tried on one session: the network closes
 /// it a minute after its last ping, and none is sent meanwhile.
 const TRY_WAYS_FOR: Duration = Duration::from_secs(50);
+/// As long as this when the route could begin at another node: a node the
+/// network blocks altogether is not worth every way to it.
+const TRY_WAYS_BEFORE_ANOTHER: Duration = Duration::from_secs(20);
 /// How long every slot may be in use before Wanderer stops asking: the
 /// network frees the slot of a device that vanished after a minute.
 const IN_USE_FOR: Duration = Duration::from_secs(90);
@@ -519,7 +522,7 @@ enum Reached {
     Yes,
     /// No way got anything through.
     No,
-    /// None did in the time the session has without a ping; some are left.
+    /// None did in the time given; some are left.
     OutOfTime,
 }
 
@@ -791,16 +794,17 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             route = self.route(settings, &around) => route,
         };
         Ok(match route {
-            Ok(route) => self.open(route, settings, guard).await,
+            Ok((route, try_for)) => self.open(route, try_for, settings, guard).await,
             Err(refused) => Err(refused),
         })
     }
 
     /// Opens the route's sessions and brings up a tunnel that carries
-    /// their traffic.
+    /// their traffic, trying the ways to the entry for `try_for`.
     async fn open(
         &mut self,
         route: Vec<Pick>,
+        try_for: Duration,
         settings: &Settings,
         guard: &GuardPolicy,
     ) -> Result<Live, Refusal> {
@@ -835,7 +839,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             onward: Vec::new(),
             entry: None,
         };
-        match self.bring_up(&mut live, settings, guard).await {
+        match self.bring_up(&mut live, try_for, settings, guard).await {
             Ok(Reached::Yes) => self.failures.clear(&self.network, node),
             Ok(Reached::No) => {
                 self.end_entry(live);
@@ -870,14 +874,19 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         Ok(live)
     }
 
-    /// The nodes for the route the person asked for.
+    /// The nodes for the route the person asked for, and how long to try the
+    /// ways to the first.
     ///
     /// Every hop is placed here, a single one too: a session on a right
     /// opens only at the Control Plane its node is connected to, so the node
     /// and its Control Plane are chosen together, from every Control Plane's
     /// list. Asking one Control Plane for a country fails whenever the
     /// country's nodes are connected to another.
-    async fn route(&self, settings: &Settings, avoid: &Avoid) -> Result<Vec<Pick>, Refusal> {
+    async fn route(
+        &self,
+        settings: &Settings,
+        avoid: &Avoid,
+    ) -> Result<(Vec<Pick>, Duration), Refusal> {
         // Each hop holds one of the subscription's slots.
         if settings.route.len() > self.slots().await {
             return Err(Refusal::Lasting(Problem::new(
@@ -896,7 +905,17 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             hops: settings.route.clone(),
             same_operator: settings.same_operator,
         };
-        route::choose(&wanted, &offered, avoid).map_err(|gap| Refusal::Lasting(Problem::route(gap)))
+        let picks = route::choose(&wanted, &offered, avoid)
+            .map_err(|gap| Refusal::Lasting(Problem::route(gap)))?;
+        let elsewhere = picks
+            .first()
+            .is_some_and(|entry| route::begins_elsewhere(&wanted, &offered, avoid, entry.node));
+        let try_for = if elsewhere {
+            TRY_WAYS_BEFORE_ANOTHER
+        } else {
+            TRY_WAYS_FOR
+        };
+        Ok((picks, try_for))
     }
 
     /// Adds the hop `pick` to the end of the chain, asking for its session
@@ -961,11 +980,12 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
     }
 
     /// Tries every way to reach the entry, with the hops after it, until one
-    /// carries traffic, or the session has no time left; the guard holds if
-    /// none does. No session pings until one does.
+    /// carries traffic, or `try_for` has passed; the guard holds if none does.
+    /// No session pings until one does.
     async fn bring_up(
         &mut self,
         live: &mut Live,
+        try_for: Duration,
         settings: &Settings,
         guard: &GuardPolicy,
     ) -> Result<Reached, DaemonError> {
@@ -975,7 +995,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
         self.blocked.last(&mut candidates);
         let mut reached = Reached::No;
         for candidate in candidates {
-            if began.elapsed() >= TRY_WAYS_FOR {
+            if began.elapsed() >= try_for {
                 reached = Reached::OutOfTime;
                 break;
             }
@@ -1087,7 +1107,7 @@ impl<S: Store + 'static, W: Wallet + 'static, E: Engine> Supervisor<S, W, E> {
             self.set(State::Holding {
                 problem: Problem::new(problem::Kind::Lost, reason.clone()),
             });
-            match self.bring_up(live, settings, guard).await {
+            match self.bring_up(live, TRY_WAYS_FOR, settings, guard).await {
                 Ok(Reached::Yes) => {
                     self.announce(live);
                     failed_checks = 0;

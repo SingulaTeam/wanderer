@@ -157,6 +157,21 @@ pub fn choose(wanted: &Wanted, offered: &[Offered], avoid: &Avoid) -> Result<Vec
     })
 }
 
+/// Whether a route for `wanted` could begin at a node other than `entry` that
+/// `avoid` does not name.
+#[must_use]
+pub fn begins_elsewhere(
+    wanted: &Wanted,
+    offered: &[Offered],
+    avoid: &Avoid,
+    entry: StarId,
+) -> bool {
+    let country = wanted.hops.first().copied().flatten();
+    offered.iter().any(|o| {
+        o.node != entry && avoid.rank(o) == 0 && (country.is_none() || o.country == country)
+    })
+}
+
 /// Load in steps of a tenth: closer than that is noise, and the shuffle
 /// decides.
 fn rank(load: f32) -> u8 {
@@ -409,6 +424,23 @@ mod tests {
         let avoid = Avoid::from_iter([StarId(10), StarId(20)]);
         let route = choose(&wanted(&[None], false), &offered, &avoid).unwrap();
         assert_eq!(nodes(&route), [10], "the one that failed longest ago");
+    }
+
+    #[test]
+    fn another_entry_is_one_in_the_country_that_has_not_failed() {
+        let offered = [
+            offered(1, 1, 10, 1, "NL", 0.0),
+            offered(1, 1, 6, 1, "NL", 0.0),
+            offered(1, 1, 7, 1, "DE", 0.0),
+        ];
+        let elsewhere = |country: Option<&str>, failed: &[u64]| {
+            let avoid = failed.iter().copied().map(StarId).collect();
+            begins_elsewhere(&wanted(&[country], false), &offered, &avoid, StarId(6))
+        };
+        assert!(elsewhere(Some("NL"), &[]));
+        assert!(!elsewhere(Some("NL"), &[10]));
+        assert!(elsewhere(None, &[10]));
+        assert!(!elsewhere(Some("JP"), &[]));
     }
 
     #[test]
